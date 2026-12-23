@@ -31,7 +31,15 @@ def _base_layout(
     show_legend: bool = True,
 ) -> dict:
     layout = dict(
-        title=dict(text=title, font=dict(size=18)),
+        title=dict(
+            text=title,
+            font=dict(size=18),
+            x=0.0,
+            xanchor="left",
+            y=0.98,
+            yanchor="top",
+            pad=dict(t=4, b=12),
+        ),
         xaxis=dict(
             title=x_title,
             range=list(x_range) if x_range else None,
@@ -47,9 +55,9 @@ def _base_layout(
             zeroline=True,
         ),
         height=height,
-        margin=dict(l=60, r=30, t=60, b=50),
+        margin=dict(l=60, r=30, t=80, b=50),
         showlegend=show_legend,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        legend=dict(orientation="h", yanchor="bottom", y=-0.22, x=0),
         template="plotly_white",
     )
     return layout
@@ -82,6 +90,7 @@ def fig_random_walk(
             y_title="position",
             x_range=(float(t[0]), float(t[-1])),
             y_range=y_range,
+            show_legend=False,
         )
     )
     return fig
@@ -105,7 +114,7 @@ def fig_scaled_walk(
     marker_size = 6 if n_grid <= 50 else 4
 
     if title is None:
-        title = f"Scaled walk W<sub>n</sub>(t)  —  n = {n:,}  ·  1/√n = {1/np.sqrt(n):.4f}"
+        title = f"Scaled walk Wₙ(t)  —  n = {n:,}  ·  1/√n = {1/np.sqrt(n):.4f}"
 
     fig = go.Figure(
         data=[
@@ -113,7 +122,7 @@ def fig_scaled_walk(
                 x=t,
                 y=values,
                 mode=mode,
-                name=f"W_{n}(t)",
+                name="Wₙ(t)",
                 line=dict(color=color, width=2),
                 marker=dict(size=marker_size, color=color),
             )
@@ -123,9 +132,10 @@ def fig_scaled_walk(
         **_base_layout(
             title=title,
             x_title="t",
-            y_title="W_n(t)",
+            y_title="Wₙ(t)",
             x_range=(0.0, T),
             y_range=y_range,
+            show_legend=False,
         )
     )
     # Annotation with scaling factor
@@ -321,7 +331,7 @@ def fig_clt_histogram(
     fig.update_layout(
         **_base_layout(
             title=(
-                f"Law of W<sub>n</sub>(t) at t = {t}  ·  n = {n:,}  ·  "
+                f"Law of Wₙ(t) at t = {t}  ·  n = {n:,}  ·  "
                 f"mean̂ = {emp_mean:.3f}  ·  var̂ = {emp_var:.3f}  (theory {exact_var:.3f})"
             ),
             x_title="W_n(t)",

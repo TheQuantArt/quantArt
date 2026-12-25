@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuantArt limits of Black-Scholes</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; background: #ffffff; color: #1F2933;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif; overflow: hidden;
+    }
+    #wrap { width: 100%; background: #ffffff; }
+    #stage { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #ffffff; }
+    canvas { display: block; width: 100%; height: 100%; background: #ffffff; outline: none; }
+    body:focus, canvas:focus { outline: none; }
+    #controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+      padding: 10px 4px 4px; background: #ffffff;
+    }
+    button {
+      appearance: none; border: 1px solid #E6E6E6; background: #ffffff; color: #1F2933;
+      font: 600 14px/1 "Segoe UI", Helvetica, Arial, sans-serif; padding: 8px 12px; cursor: pointer;
+    }
+    button.primary { background: #2E86AB; border-color: #2E86AB; color: #ffffff; }
+    label.speed { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-left: 6px; }
+    input[type="range"] { width: 120px; }
+    body.recording #controls { display: none; }
+  </style>
+</head>
+<body tabindex="0">
+  <div id="wrap">
+    <div id="stage"><canvas id="chart" tabindex="0"></canvas></div>
+    <div id="controls">
+      <button class="primary" id="btn-play" type="button">Play</button>
+      <button id="btn-pause" type="button">Pause</button>
+      <button id="btn-reset" type="button">Reset</button>
+      <button id="btn-replay" type="button">Replay</button>
+      <button id="btn-back" type="button">Previous</button>
+      <button id="btn-next" type="button">Next</button>
+      <label class="speed">Speed
+        <input id="speed" type="range" min="0.25" max="3" step="0.25" value="1" />
+        <span id="speed-label">1.00x</span>
+      </label>
+    </div>
+  </div>
+  <script>
+    const DATA = __PAYLOAD__;
+    const BLUE = "#2E86AB";
+    const ORANGE = "#E94F37";
+    const RED = "#C0392B";
+    const INK = "#1F2933";
+    const GREY = "rgba(31,41,51,0.45)";
+    const GRID = "rgba(128,128,128,0.25)";
+    const FONT = '"Segoe UI", Helvetica, Arial, sans-serif';
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+    const N = DATA.pathA.length - 1;
+    const STAGES = [
+      { id: 1, ms: 1200 }, { id: 2, ms: 1400 }, { id: 3, ms: 4000 }, { id: 4, ms: 2400 },
+      { id: 5, ms: 2200 }, { id: 6, ms: 2400 }, { id: 7, ms: 1800 }, { id: 8, ms: 1800 },
+      { id: 9, ms: 1400 }, { id: 10, ms: 1400 }, { id: 11, ms: 1600 }
+    ];
+    const state = {
+      stage: DATA.startStage || 1,
+      elapsed: 0,
+      playing: false,
+      lastTs: 0,
+      speed: DATA.speed || 1,
+      done: false
+    };
+    if (DATA.recording) document.body.classList.add("recording");
+
+    function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function ease(t) { return t * t * (3 - 2 * t); }
+    function duration() { return STAGES[state.stage - 1].ms; }
+    function progress() { return state.done ? 1 : clamp(state.elapsed / duration(), 0, 1); }
+
+    function resize() {
+      const stage = document.getElementById("stage");
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const w = Math.max(640, stage.clientWidth);
+      const h = Math.max(360, stage.clientHeight);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      draw();
+    }
+
+    function stockBox(w, h, split) {
+      if (split) return { left: 78, right: w * 0.50 - 28, top: 42, bottom: h - 70 };
+      return { left: 92, right: w - 292, top: 42, bottom: h - 74 };
+    }
+    function skewBox(w, h, split) {
+      if (split) return { left: w * 0.50 + 62, right: w - 46, top: 42, bottom: h - 70 };
+      return { left: 92, right: w - 54, top: 42, bottom: h - 74 };
+    }
+    function xMonth(box, month) {
+      return box.left + ((month - DATA.xMin) / (DATA.xMax - DATA.xMin)) * (box.right - box.left);
+    }
+    function yPrice(box, price) {
+      return box.bottom - ((price - DATA.yMin) / (DATA.yMax - DATA.yMin)) * (box.bottom - box.top);
+    }
+    function xStrike(box, strike) {
+      return box.left + ((strike - DATA.kMin) / (DATA.kMax - DATA.kMin)) * (box.right - box.left);
+    }
+    function yVol(box, iv) {
+      return box.bottom - ((iv - DATA.vMin) / (DATA.vMax - DATA.vMin)) * (box.bottom - box.top);
+    }
+    function dayToMonth(day) { return 12 * day / N; }
+    function priceAt(path, day) {
+      const i = clamp(Math.floor(day), 0, N - 1);
+      const t = clamp(day - i, 0, 1);
+      if (day >= N) return path[N];
+      return lerp(path[i], path[i + 1], t);
+    }
+
+    function drawNote(lines, x, y, alpha, color) {
+      ctx.save();
+      ctx.globalAlpha = alpha == null ? 1 : alpha;
+      ctx.font = "18px " + FONT;
+      ctx.fillStyle = color || INK;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      lines.forEach(function (line, i) { ctx.fillText(line, x, y + i * 24); });
+      ctx.restore();
+    }
+    function drawDot(x, y, color, r) {
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x, y, r || 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawStockAxes(box) {
+      ctx.save();
+      ctx.strokeStyle = GRID;
+      ctx.fillStyle = INK;
+      ctx.font = "16px " + FONT;
+      [60, 80, 100, 120, 140].forEach(function (price) {
+        const y = yPrice(box, price);
+        ctx.beginPath(); ctx.moveTo(box.left, y); ctx.lineTo(box.right, y); ctx.stroke();
+        ctx.textAlign = "right"; ctx.textBaseline = "middle";
+        ctx.fillText(String(price), box.left - 10, y);
+      });
+      [0, 2, 4, 6, 8, 10, 12].forEach(function (month) {
+        const x = xMonth(box, month);
+        ctx.beginPath(); ctx.moveTo(x, box.top); ctx.lineTo(x, box.bottom); ctx.stroke();
+        ctx.textAlign = "center"; ctx.textBaseline = "top";
+        ctx.fillText(String(month), x, box.bottom + 8);
+      });
+      ctx.strokeStyle = "#E6E6E6";
+      ctx.beginPath();
+      ctx.moveTo(box.left, box.top); ctx.lineTo(box.left, box.bottom); ctx.lineTo(box.right, box.bottom);
+      ctx.stroke();
+      ctx.fillStyle = INK;
+      ctx.font = "18px " + FONT;
+      ctx.textAlign = "center";
+      ctx.fillText("Time (months)", (box.left + box.right) / 2, box.bottom + 34);
+      ctx.save();
+      ctx.translate(box.left - 58, (box.top + box.bottom) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText("Stock price ($)", 0, 0);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawSkewAxes(box) {
+      ctx.save();
+      ctx.strokeStyle = GRID;
+      ctx.fillStyle = INK;
+      ctx.font = "16px " + FONT;
+      [0.20, 0.23, 0.26, 0.29, 0.32, 0.35].forEach(function (iv) {
+        const y = yVol(box, iv);
+        ctx.beginPath(); ctx.moveTo(box.left, y); ctx.lineTo(box.right, y); ctx.stroke();
+        ctx.textAlign = "right"; ctx.textBaseline = "middle";
+        ctx.fillText(Math.round(iv * 100) + "%", box.left - 10, y);
+      });
+      [80, 90, 100, 110, 120].forEach(function (k) {
+        const x = xStrike(box, k);
+        ctx.beginPath(); ctx.moveTo(x, box.top); ctx.lineTo(x, box.bottom); ctx.stroke();
+        ctx.textAlign = "center"; ctx.textBaseline = "top";
+        ctx.fillText(String(k), x, box.bottom + 8);
+      });
+      ctx.strokeStyle = "#E6E6E6";
+      ctx.beginPath();
+      ctx.moveTo(box.left, box.top); ctx.lineTo(box.left, box.bottom); ctx.lineTo(box.right, box.bottom);
+      ctx.stroke();
+      ctx.fillStyle = INK;
+      ctx.font = "18px " + FONT;
+      ctx.textAlign = "center";
+      ctx.fillText("Strike ($)", (box.left + box.right) / 2, box.bottom + 34);
+      ctx.save();
+      ctx.translate(box.left - 58, (box.top + box.bottom) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText("Implied volatility (%)", 0, 0);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawHLine(box, price, color, until, dash) {
+      const y = yPrice(box, price);
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash(dash || [7, 6]);
+      ctx.beginPath();
+      ctx.moveTo(box.left, y);
+      ctx.lineTo(lerp(box.left, box.right, until), y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawPath(box, path, untilDay, color, width, dash, alpha) {
+      ctx.save();
+      ctx.globalAlpha = alpha == null ? 1 : alpha;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width || 2.4;
+      ctx.lineJoin = "round";
+      ctx.setLineDash(dash || []);
+      ctx.beginPath();
+      const last = clamp(untilDay, 0, N);
+      const iLast = Math.floor(last);
+      for (let i = 0; i <= iLast; i++) {
+        const x = xMonth(box, dayToMonth(i));
+        const y = yPrice(box, path[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      if (last > iLast && iLast < N) {
+        ctx.lineTo(xMonth(box, dayToMonth(last)), yPrice(box, priceAt(path, last)));
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawSkewCurve(box, until) {
+      ctx.save();
+      ctx.strokeStyle = BLUE;
+      ctx.lineWidth = 2.7;
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      const last = DATA.skewCurve.strikes[0] + until * (DATA.skewCurve.strikes[DATA.skewCurve.strikes.length - 1] - DATA.skewCurve.strikes[0]);
+      let started = false;
+      for (let i = 0; i < DATA.skewCurve.strikes.length; i++) {
+        if (DATA.skewCurve.strikes[i] > last + 1e-9) break;
+        const x = xStrike(box, DATA.skewCurve.strikes[i]);
+        const y = yVol(box, DATA.skewCurve.vols[i]);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function stageU(id) {
+      if (state.stage > id) return 1;
+      if (state.stage < id) return 0;
+      return progress();
+    }
+
+    function drawStockScene(box, stage, u, compact) {
+      drawStockAxes(box);
+      const strikeUntil = stage === 1 ? ease(u) : 1;
+      const barrierVisible = stage >= 2 && stage !== 6;
+      const barrierUntil = stage === 2 ? ease(u) : 1;
+      const barrierAlpha = stage === 6 ? 1 - ease(u) : (stage === 7 ? ease(Math.min(1, u / 0.35)) : 1);
+
+      if (barrierVisible || stage === 6) {
+        ctx.save();
+        ctx.globalAlpha = 0.08 * barrierAlpha;
+        ctx.fillStyle = RED;
+        ctx.fillRect(box.left, yPrice(box, DATA.barrier), box.right - box.left, box.bottom - yPrice(box, DATA.barrier));
+        ctx.restore();
+        ctx.save();
+        ctx.globalAlpha = barrierAlpha;
+        drawHLine(box, DATA.barrier, RED, barrierUntil, [7, 6]);
+        if (barrierUntil > 0.75) {
+          ctx.fillStyle = RED;
+          ctx.font = "16px " + FONT;
+          ctx.textAlign = "left";
+          ctx.fillText("Knock-out barrier — $80", box.left + 12, yPrice(box, DATA.barrier) + 10);
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.globalAlpha = stage === 6 ? 1 : 0.95;
+      drawHLine(box, DATA.strike, GREY, strikeUntil, [7, 6]);
+      if (strikeUntil > 0.75) {
+        ctx.fillStyle = GREY;
+        ctx.font = "16px " + FONT;
+        ctx.textAlign = "left";
+        ctx.fillText("Strike — $110", box.left + 12, yPrice(box, DATA.strike) - 10);
+      }
+      ctx.restore();
+
+      drawDot(xMonth(box, 0), yPrice(box, DATA.s0), BLUE, 5.5);
+      if (stage === 1 && u > 0.35) {
+        drawNote(["$100"], xMonth(box, 0) + 10, yPrice(box, DATA.s0) - 28, 1, BLUE);
+      }
+
+      const pathAUntil = stage < 3 ? 0 : (stage === 3 ? ease(u) * N : N);
+      if (pathAUntil > 0) {
+        drawPath(box, DATA.pathA, pathAUntil, BLUE, 2.5);
+        const px = priceAt(DATA.pathA, pathAUntil);
+        drawDot(xMonth(box, dayToMonth(pathAUntil)), yPrice(box, px), BLUE, 5.5);
+        if (stage === 3 && u > 0.92) {
+          drawNote(["$120"], xMonth(box, 12) - 52, yPrice(box, 120) - 28, (u - 0.92) / 0.08, BLUE);
+        }
+      }
+
+      const crossDay = DATA.crossing.day;
+      let pathBUntil = 0;
+      if (stage === 4) pathBUntil = ease(u) * crossDay;
+      else if (stage === 5) pathBUntil = crossDay + ease(u) * (N - crossDay);
+      else if (stage > 5) pathBUntil = N;
+      if (pathBUntil > 0) {
+        drawPath(box, DATA.pathB, Math.min(pathBUntil, crossDay), ORANGE, 2.5);
+        if (pathBUntil > crossDay) drawPostKnockout(box, pathBUntil);
+        const bp = priceAt(DATA.pathB, pathBUntil);
+        drawDot(xMonth(box, dayToMonth(pathBUntil)), yPrice(box, bp), ORANGE, 5.5);
+      }
+
+      if (stage >= 4 && (stage > 4 || u >= 1)) {
+        const cx = xMonth(box, dayToMonth(crossDay));
+        const cy = yPrice(box, DATA.barrier);
+        drawDot(cx, cy, RED, 6);
+        drawNote(["Knocked out"], cx + 10, cy + 10, 1, RED);
+      }
+
+      if (stage >= 5 && (stage > 5 || u > 0.9)) {
+        drawNote(["$120"], xMonth(box, 12) - 52, yPrice(box, 120) - 28, 1, INK);
+      }
+
+      if (stage === 6 || stage === 7) {
+        const fade = stage === 6 ? ease(u) : 1;
+        ctx.save();
+        ctx.globalAlpha = fade;
+        ctx.strokeStyle = INK;
+        ctx.lineWidth = 1.6;
+        const bx = xMonth(box, 12) + 16;
+        ctx.beginPath();
+        ctx.moveTo(bx, yPrice(box, 110));
+        ctx.lineTo(bx + 10, yPrice(box, 110));
+        ctx.lineTo(bx + 10, yPrice(box, 120));
+        ctx.lineTo(bx, yPrice(box, 120));
+        ctx.stroke();
+        ctx.restore();
+        if (!compact) {
+          drawNote(["max(120 − 110, 0) = $10"], box.left + 16, box.top + 10, fade);
+        }
+      }
+
+      if (stage === 6 && u > 0.45 && !compact) {
+        const a = (u - 0.45) / 0.55;
+        drawNote(["European call", "Path A: $10"], box.left + 16, box.top + 46, a, BLUE);
+        drawNote(["Path B: $10"], box.left + 16, box.top + 94, a, ORANGE);
+      }
+      if (stage >= 7 && !compact) {
+        drawNote(["Down-and-out call", "Path A: $10"], box.left + 16, box.top + 46, stage === 7 ? ease(u) : 1, BLUE);
+        drawNote(["Path B: $0"], box.left + 16, box.top + 94, stage === 7 ? ease(u) : 1, RED);
+      }
+    }
+
+    function drawPostKnockout(box, untilDay) {
+      ctx.save();
+      ctx.strokeStyle = ORANGE;
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 2.3;
+      ctx.setLineDash([6, 5]);
+      ctx.beginPath();
+      const last = clamp(untilDay, DATA.crossing.day, N);
+      ctx.moveTo(xMonth(box, dayToMonth(DATA.crossing.day)), yPrice(box, DATA.barrier));
+      const start = Math.ceil(DATA.crossing.day);
+      const iLast = Math.floor(last);
+      for (let i = start; i <= iLast; i++) {
+        ctx.lineTo(xMonth(box, dayToMonth(i)), yPrice(box, DATA.pathB[i]));
+      }
+      if (last > iLast && iLast < N) {
+        ctx.lineTo(xMonth(box, dayToMonth(last)), yPrice(box, priceAt(DATA.pathB, last)));
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawTable(w, h, alpha) {
+      const x = w - 268;
+      const y = 78;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = INK;
+      ctx.font = "16px " + FONT;
+      ctx.textAlign = "left";
+      ctx.fillText("Path A", x + 148, y);
+      ctx.fillText("Path B", x + 214, y);
+      const rows = [
+        ["Final stock price", "$120", "$120", INK, INK],
+        ["European call", "$10", "$10", BLUE, ORANGE],
+        ["Down-and-out call", "$10", "$0", BLUE, RED]
+      ];
+      rows.forEach(function (row, i) {
+        const yy = y + 32 + i * 30;
+        ctx.fillStyle = INK;
+        ctx.fillText(row[0], x, yy);
+        ctx.fillStyle = row[3];
+        ctx.fillText(row[1], x + 148, yy);
+        ctx.fillStyle = row[4];
+        ctx.fillText(row[2], x + 214, yy);
+      });
+      ctx.restore();
+    }
+
+    function drawSkewScene(box, stage, u, compact) {
+      drawSkewAxes(box);
+      const until = stage === 8 ? ease(u) : 1;
+      drawSkewCurve(box, until);
+      if (stage >= 9) {
+        const a = stage === 9 ? ease(u) : 1;
+        const x = xStrike(box, 110);
+        const y = yVol(box, DATA.iv110);
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.strokeStyle = ORANGE;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, box.bottom); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(box.left, y); ctx.stroke();
+        ctx.restore();
+        drawDot(x, y, BLUE, 6.5);
+        if (!compact) drawNote(["Strike = $110", "IV = 25%"], box.left + 16, box.top + 12, a);
+      }
+      if (stage >= 10) {
+        const a = stage === 10 ? ease(u) : 1;
+        const x = xStrike(box, 80);
+        const y = yVol(box, DATA.iv80);
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.strokeStyle = RED;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, box.bottom); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(box.left, y); ctx.stroke();
+        ctx.restore();
+        drawDot(x, y, RED, 6.5);
+        if (!compact) drawNote(["Strike = $80", "IV = 31%"], box.left + 16, box.top + 64, a, RED);
+      }
+    }
+
+    function draw() {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      const u = progress();
+      const stage = state.stage;
+
+      if (stage <= 7) {
+        const box = stockBox(w, h, false);
+        drawStockScene(box, stage, u, false);
+        if (stage === 7) drawTable(w, h, ease(u));
+      } else if (stage <= 10) {
+        if (stage === 8 && u < 1) {
+          ctx.save();
+          ctx.globalAlpha = 1 - ease(u);
+          drawStockScene(stockBox(w, h, false), 7, 1, false);
+          drawTable(w, h, 1 - ease(u));
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.globalAlpha = stage === 8 ? ease(u) : 1;
+        drawSkewScene(skewBox(w, h, false), stage, stage === 8 ? 1 : u, false);
+        ctx.restore();
+      } else {
+        const left = stockBox(w, h, true);
+        const right = skewBox(w, h, true);
+        ctx.save();
+        ctx.globalAlpha = ease(u);
+        drawStockScene(left, 7, 1, true);
+        drawSkewScene(right, 10, 1, true);
+        ctx.restore();
+      }
+    }
+
+    function tick(ts) {
+      if (!state.playing) { state.lastTs = 0; draw(); return; }
+      if (!state.lastTs) state.lastTs = ts;
+      const dt = ts - state.lastTs;
+      state.lastTs = ts;
+      state.elapsed = Math.min(duration(), state.elapsed + dt * state.speed);
+      if (state.elapsed >= duration()) { state.playing = false; state.done = true; }
+      draw();
+      if (state.playing) requestAnimationFrame(tick);
+    }
+    function play() {
+      if (state.done || state.elapsed >= duration()) { state.elapsed = 0; state.done = false; }
+      state.playing = true; state.lastTs = 0; requestAnimationFrame(tick);
+    }
+    function pause() { state.playing = false; draw(); }
+    function reset() {
+      state.playing = false; state.stage = 1; state.elapsed = 0; state.done = false; draw();
+    }
+    function replay() { state.elapsed = 0; state.done = false; play(); }
+    function showCompleted(stage) {
+      state.playing = false; state.stage = stage; state.elapsed = duration(); state.done = true; draw();
+    }
+    function nextStage() {
+      if (!state.done && state.elapsed <= 0 && !state.playing) { play(); return; }
+      if (!state.done) { state.playing = false; state.elapsed = duration(); state.done = true; draw(); return; }
+      if (state.stage < 11) { state.stage += 1; state.elapsed = 0; state.done = false; play(); }
+    }
+    function prevStage() {
+      if (!state.done && state.elapsed > 0) { state.playing = false; state.elapsed = 0; state.done = false; draw(); return; }
+      if (state.stage > 1) showCompleted(state.stage - 1);
+      else reset();
+    }
+
+    document.getElementById("btn-play").onclick = play;
+    document.getElementById("btn-pause").onclick = pause;
+    document.getElementById("btn-reset").onclick = reset;
+    document.getElementById("btn-replay").onclick = replay;
+    document.getElementById("btn-back").onclick = prevStage;
+    document.getElementById("btn-next").onclick = nextStage;
+    document.getElementById("speed").oninput = function (event) {
+      state.speed = Number(event.target.value);
+      document.getElementById("speed-label").textContent = state.speed.toFixed(2) + "x";
+    };
+    document.getElementById("speed").value = String(state.speed);
+    document.getElementById("speed-label").textContent = Number(state.speed).toFixed(2) + "x";
+
+    if ((DATA.startStage || 1) > 1) {
+      state.stage = DATA.startStage;
+      state.elapsed = 0;
+      state.done = false;
+    }
+
+    let lastKeyAt = 0, lastKeyId = "";
+    function sendNav(action) {
+      try { window.parent.postMessage({ source: "quantart-nav", action: action }, "*"); } catch (err) {}
+    }
+    function onKey(event) {
+      const tag = (event.target && event.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const keyId = event.code || event.key || "";
+      const now = Date.now();
+      if (keyId && keyId === lastKeyId && now - lastKeyAt < 90) return;
+      lastKeyId = keyId; lastKeyAt = now;
+      const stop = function () { if (event.preventDefault) event.preventDefault(); };
+      if (event.key === "h" || event.key === "H") { stop(); sendNav("toggle"); }
+      else if (event.key === "1" || event.code === "Digit1" || event.code === "Numpad1") { stop(); sendNav("sim1"); }
+      else if (event.key === "2" || event.code === "Digit2" || event.code === "Numpad2") { stop(); sendNav("sim2"); }
+      else if (event.key === "3" || event.code === "Digit3" || event.code === "Numpad3") { stop(); sendNav("sim3"); }
+      else if (event.key === "4" || event.code === "Digit4" || event.code === "Numpad4") { stop(); sendNav("sim4"); }
+      else if (event.key === "5" || event.code === "Digit5" || event.code === "Numpad5") { stop(); sendNav("sim5"); }
+      else if (event.key === "Escape" || event.code === "Escape") { stop(); sendNav("exit"); }
+      else if (event.code === "Space") { stop(); if (state.playing) pause(); else play(); }
+      else if (event.key === "r" || event.key === "R") reset();
+      else if (event.key === "ArrowRight") { stop(); nextStage(); }
+      else if (event.key === "ArrowLeft") { stop(); prevStage(); }
+    }
+    window.qaHandleKey = onKey;
+    window.qaShowCompleted = showCompleted;
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("message", function (event) {
+      if (!event.data || event.data.source !== "quantart-keys") return;
+      onKey(event.data);
+    });
+    window.addEventListener("resize", resize);
+    resize();
+    window.focus();
+    document.body.focus();
+    canvas.focus();
+  </script>
+</body>
+</html>

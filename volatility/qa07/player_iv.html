@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuantArt implied volatility</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      color: #1F2933;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      overflow: hidden;
+    }
+    #wrap { width: 100%; background: #ffffff; }
+    #stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #ffffff;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #ffffff;
+      outline: none;
+    }
+    body:focus, canvas:focus { outline: none; }
+    #controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+      padding: 10px 4px 4px;
+      background: #ffffff;
+    }
+    button {
+      appearance: none;
+      border: 1px solid #E6E6E6;
+      background: #ffffff;
+      color: #1F2933;
+      font: 600 14px/1 "Segoe UI", Helvetica, Arial, sans-serif;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #2E86AB;
+      border-color: #2E86AB;
+      color: #ffffff;
+    }
+    label.speed {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      color: #1F2933;
+      margin-left: 6px;
+    }
+    input[type="range"] { width: 120px; }
+    body.recording #controls { display: none; }
+  </style>
+</head>
+<body tabindex="0">
+  <div id="wrap">
+    <div id="stage">
+      <canvas id="chart" tabindex="0"></canvas>
+    </div>
+    <div id="controls">
+      <button class="primary" id="btn-play" type="button">Play</button>
+      <button id="btn-pause" type="button">Pause</button>
+      <button id="btn-reset" type="button">Reset</button>
+      <button id="btn-replay" type="button">Replay</button>
+      <button id="btn-back" type="button">Previous</button>
+      <button id="btn-next" type="button">Next</button>
+      <label class="speed">Speed
+        <input id="speed" type="range" min="0.25" max="3" step="0.25" value="1" />
+        <span id="speed-label">1.00x</span>
+      </label>
+    </div>
+  </div>
+  <script>
+    const DATA = __PAYLOAD__;
+    const COLOR_A = "#2E86AB";
+    const COLOR_B = "#E94F37";
+    const COLOR_INK = "#1F2933";
+    const COLOR_GRID = "rgba(128,128,128,0.25)";
+    const COLOR_LINE = "#E6E6E6";
+    const FONT = '"Segoe UI", Helvetica, Arial, sans-serif';
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+    const STAGE_MS = {
+      1: 4200, 2: 3200, 3: 3400, 4: 5200, 5: 2400,
+      6: 2800, 7: 2400, 8: 4200, 9: 3800, 10: 4600, 11: 3600
+    };
+
+    const state = {
+      stage: DATA.startStage || 1,
+      elapsed: 0,
+      playing: false,
+      lastTs: 0,
+      speed: DATA.speed || 1,
+      done: false,
+    };
+
+    if (DATA.recording) document.body.classList.add("recording");
+
+    function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function ease(t) { return t * t * (3 - 2 * t); }
+
+    function resize() {
+      const stage = document.getElementById("stage");
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const w = Math.max(640, stage.clientWidth);
+      const h = Math.max(360, stage.clientHeight);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      draw();
+    }
+
+    function plotBox(w, h) {
+      return { left: 100, right: w - 42, top: 36, bottom: h - 78 };
+    }
+
+    function xMap(box, sigma, xMin, xMax) {
+      return box.left + ((sigma - xMin) / (xMax - xMin)) * (box.right - box.left);
+    }
+    function yMap(box, value, yMin, yMax) {
+      return box.bottom - ((value - yMin) / (yMax - yMin)) * (box.bottom - box.top);
+    }
+
+    function interp(xs, ys, x) {
+      if (x <= xs[0]) return ys[0];
+      if (x >= xs[xs.length - 1]) return ys[ys.length - 1];
+      let lo = 0;
+      let hi = xs.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (xs[mid] <= x) lo = mid;
+        else hi = mid;
+      }
+      const t = (x - xs[lo]) / (xs[hi] - xs[lo]);
+      return lerp(ys[lo], ys[hi], t);
+    }
+
+    function callAt(sigma) { return interp(DATA.sigmas, DATA.calls, sigma); }
+    function vegaAt(sigma) { return interp(DATA.sigmas, DATA.vegas, sigma); }
+    function errorAt(sigma) { return callAt(sigma) - DATA.market; }
+
+    function stageDuration() { return STAGE_MS[state.stage] || 3000; }
+    function progress() {
+      const d = stageDuration();
+      return d <= 0 ? 1 : clamp(state.elapsed / d, 0, 1);
+    }
+
+    function axesFor(stage, u) {
+      let xMin = 0;
+      let xMax = 0.50;
+      let yMin = DATA.priceMin;
+      let yMax = DATA.priceMax;
+      let yTitle = DATA.labels.priceAxis;
+      let shift = 0;
+      let errorMode = false;
+      if (stage === 6) {
+        const t = ease(u);
+        shift = t * DATA.market;
+        yMin = lerp(DATA.priceMin, DATA.errorMin, t);
+        yMax = lerp(DATA.priceMax, DATA.errorMax, t);
+        yTitle = t < 0.55 ? DATA.labels.priceAxis : DATA.labels.errorAxis;
+        errorMode = t > 0.85;
+      } else if (stage >= 7 && stage <= 10) {
+        shift = DATA.market;
+        yMin = DATA.errorMin;
+        yMax = DATA.errorMax;
+        yTitle = DATA.labels.errorAxis;
+        errorMode = true;
+      }
+      if (stage === 10) {
+        const z = ease(clamp(u / 0.34, 0, 1));
+        xMin = lerp(0, DATA.zoomXMin, z);
+        xMax = lerp(0.50, DATA.zoomXMax, z);
+        yMin = lerp(DATA.errorMin, DATA.zoomYMin, z);
+        yMax = lerp(DATA.errorMax, DATA.zoomYMax, z);
+      }
+      if (stage === 11) {
+        const t = ease(clamp(u / 0.42, 0, 1));
+        shift = (1 - t) * DATA.market;
+        yMin = lerp(DATA.errorMin, DATA.priceMin, t);
+        yMax = lerp(DATA.errorMax, DATA.priceMax, t);
+        yTitle = t < 0.55 ? DATA.labels.errorAxis : DATA.labels.priceAxis;
+        errorMode = t < 0.2;
+      }
+      return { xMin: xMin, xMax: xMax, yMin: yMin, yMax: yMax, yTitle: yTitle, shift: shift, errorMode: errorMode };
+    }
+
+    function nicePriceTicks(yMin, yMax) {
+      const span = yMax - yMin;
+      const step = span > 14 ? 4 : span > 6 ? 2 : span > 1.2 ? 0.5 : span > 0.2 ? 0.02 : 0.01;
+      const ticks = [];
+      const start = Math.ceil((yMin - 1e-9) / step) * step;
+      for (let v = start; v <= yMax + 1e-9; v += step) ticks.push(Number(v.toFixed(4)));
+      if (yMin <= 0 && yMax >= 0 && ticks.indexOf(0) < 0) ticks.unshift(0);
+      return ticks;
+    }
+
+    function xTicks(xMin, xMax) {
+      if (xMax - xMin > 0.2) return [0, 0.10, 0.20, 0.30, 0.40, 0.50];
+      return [0.248, 0.250, 0.252];
+    }
+
+    function drawGrid(box, axes) {
+      ctx.save();
+      ctx.strokeStyle = COLOR_GRID;
+      ctx.lineWidth = 1;
+      ctx.fillStyle = COLOR_INK;
+      ctx.font = "16px " + FONT;
+      nicePriceTicks(axes.yMin, axes.yMax).forEach(function (yv) {
+        const y = yMap(box, yv, axes.yMin, axes.yMax);
+        ctx.beginPath();
+        ctx.moveTo(box.left, y);
+        ctx.lineTo(box.right, y);
+        ctx.stroke();
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        let label;
+        if (axes.yMax < 1) label = yv.toFixed(2);
+        else if (axes.yMin >= -0.001 && !axes.errorMode) label = "$" + Math.round(yv);
+        else label = yv.toFixed(0);
+        ctx.fillText(label, box.left - 10, y);
+      });
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      xTicks(axes.xMin, axes.xMax).forEach(function (xv) {
+        if (xv < axes.xMin - 1e-9 || xv > axes.xMax + 1e-9) return;
+        const x = xMap(box, xv, axes.xMin, axes.xMax);
+        ctx.beginPath();
+        ctx.moveTo(x, box.top);
+        ctx.lineTo(x, box.bottom);
+        ctx.stroke();
+        const pct = xv * 100;
+        ctx.fillText((axes.xMax - axes.xMin > 0.2 ? Math.round(pct) : pct.toFixed(1)) + "%", x, box.bottom + 8);
+      });
+      ctx.strokeStyle = COLOR_LINE;
+      ctx.beginPath();
+      ctx.moveTo(box.left, box.top);
+      ctx.lineTo(box.left, box.bottom);
+      ctx.lineTo(box.right, box.bottom);
+      ctx.stroke();
+      ctx.fillStyle = COLOR_INK;
+      ctx.font = "18px " + FONT;
+      ctx.textAlign = "center";
+      ctx.fillText(DATA.labels.volAxis, (box.left + box.right) / 2, box.bottom + 34);
+      ctx.save();
+      ctx.translate(24, (box.top + box.bottom) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(axes.yTitle, 0, 0);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawCurve(box, axes, untilSigma) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(box.left, box.top, box.right - box.left, box.bottom - box.top);
+      ctx.clip();
+      ctx.strokeStyle = COLOR_A;
+      ctx.lineWidth = 2.8;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < DATA.sigmas.length; i++) {
+        const sigma = DATA.sigmas[i];
+        if (sigma > untilSigma + 1e-12) break;
+        const yVal = DATA.calls[i] - axes.shift;
+        const x = xMap(box, sigma, axes.xMin, axes.xMax);
+        const y = yMap(box, yVal, axes.yMin, axes.yMax);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawDashed(box, x0, y0, x1, y1, alpha) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(box.left - 1, box.top - 1, box.right - box.left + 2, box.bottom - box.top + 2);
+      ctx.clip();
+      ctx.strokeStyle = COLOR_B;
+      ctx.globalAlpha = alpha == null ? 1 : alpha;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 6]);
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawDot(box, sigma, value, axes, color, radius) {
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(xMap(box, sigma, axes.xMin, axes.xMax), yMap(box, value, axes.yMin, axes.yMax), radius || 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawLabel(text, x, y, align, size, color) {
+      ctx.save();
+      ctx.font = (size || 20) + "px " + FONT;
+      ctx.fillStyle = color || COLOR_INK;
+      ctx.textAlign = align || "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(text, x, y);
+      ctx.restore();
+    }
+
+    function drawTangent(box, axes, sigma, alpha) {
+      const y0 = callAt(sigma) - axes.shift;
+      const slope = vegaAt(sigma);
+      const xLeft = axes.xMin;
+      const xRight = axes.xMax;
+      const yLeft = y0 + slope * (xLeft - sigma);
+      const yRight = y0 + slope * (xRight - sigma);
+      drawDashed(
+        box,
+        xMap(box, xLeft, axes.xMin, axes.xMax),
+        yMap(box, yLeft, axes.yMin, axes.yMax),
+        xMap(box, xRight, axes.xMin, axes.xMax),
+        yMap(box, yRight, axes.yMin, axes.yMax),
+        alpha
+      );
+    }
+
+    function highlightZero(box, axes) {
+      if (axes.yMin > 0 || axes.yMax < 0) return;
+      const y = yMap(box, 0, axes.yMin, axes.yMax);
+      ctx.save();
+      ctx.strokeStyle = COLOR_INK;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(box.left, y);
+      ctx.lineTo(box.right, y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawStageOverlay(box, axes, stage, u) {
+      const market = DATA.market;
+      const sig25 = DATA.sigmaForward;
+      const call25 = DATA.forwardCall;
+      const iv = DATA.iv;
+
+      if (stage === 2) {
+        const up = ease(clamp(u / 0.42, 0, 1));
+        const across = ease(clamp((u - 0.42) / 0.40, 0, 1));
+        const x = xMap(box, sig25, axes.xMin, axes.xMax);
+        const yCurve = yMap(box, call25, axes.yMin, axes.yMax);
+        const yBase = yMap(box, 0, axes.yMin, axes.yMax);
+        drawDashed(box, x, yBase, x, lerp(yBase, yCurve, up));
+        if (across > 0) {
+          drawDashed(box, x, yCurve, lerp(x, box.left, across), yCurve);
+        }
+        if (u > 0.42) drawDot(box, sig25, call25, axes, COLOR_B, 5.5);
+        if (u > 0.82) {
+          drawLabel(DATA.labels.market, box.left + 12, yCurve - 16, "left", 22, COLOR_B);
+          drawLabel(DATA.labels.forwardSigma, x + 36, box.bottom - 16, "left", 18, COLOR_B);
+        }
+      }
+
+      if (stage === 3) {
+        const across = ease(clamp(u / 0.42, 0, 1));
+        const down = ease(clamp((u - 0.42) / 0.40, 0, 1));
+        const y = yMap(box, market, axes.yMin, axes.yMax);
+        const xHit = xMap(box, iv, axes.xMin, axes.xMax);
+        const yCurve = yMap(box, callAt(iv), axes.yMin, axes.yMax);
+        drawDashed(box, box.left, y, lerp(box.left, xHit, across), y);
+        if (u > 0.40) drawDot(box, iv, callAt(iv), axes, COLOR_B, 5.5);
+        if (down > 0) {
+          drawDashed(box, xHit, yCurve, xHit, lerp(yCurve, box.bottom, down));
+        }
+        if (u > 0.82) {
+          drawLabel(DATA.labels.market, box.left + 12, y - 16, "left", 22, COLOR_B);
+          drawLabel(DATA.labels.question, xHit, box.bottom - 18, "center", 28, COLOR_B);
+        }
+      }
+
+      if (stage === 4) {
+        const move = ease(u);
+        const sigma = lerp(0.14, 0.40, move);
+        drawTangent(box, axes, sigma, 1);
+        drawDot(box, sigma, callAt(sigma), axes, COLOR_B, 6);
+        drawLabel(DATA.labels.vega, box.right - 8, box.top + 22, "right", 24, COLOR_INK);
+      }
+
+      if (stage === 5) {
+        const across = ease(clamp(u / 0.55, 0, 1));
+        const y = yMap(box, market, axes.yMin, axes.yMax);
+        drawDashed(box, box.left, y, lerp(box.left, box.right, across), y);
+        if (u > 0.55) {
+          drawDot(box, iv, callAt(iv), axes, COLOR_B, 6.5);
+          drawLabel(DATA.labels.market, box.left + 12, y - 16, "left", 22, COLOR_B);
+        }
+      }
+
+      if (stage === 6) {
+        const y = yMap(box, market - axes.shift, axes.yMin, axes.yMax);
+        drawDashed(box, box.left, y, box.right, y);
+        if (u > 0.88) highlightZero(box, axes);
+      }
+
+      if (stage >= 7 && stage <= 10) {
+        highlightZero(box, axes);
+      }
+
+      if (stage === 7) {
+        const row = DATA.iterations[0];
+        const rise = ease(clamp(u / 0.55, 0, 1));
+        const x = xMap(box, row.sigma, axes.xMin, axes.xMax);
+        const y0 = yMap(box, 0, axes.yMin, axes.yMax);
+        const yErr = yMap(box, row.error, axes.yMin, axes.yMax);
+        drawDashed(box, x, y0, x, lerp(y0, yErr, rise));
+        if (u > 0.55) drawDot(box, row.sigma, row.error, axes, COLOR_B, 6);
+        if (u > 0.70) {
+          drawLabel(DATA.labels.sigma0, box.left + 16, box.top + 24, "left", 22, COLOR_INK);
+          drawLabel(DATA.labels.call0, box.left + 16, box.top + 50, "left", 20, COLOR_INK);
+          drawLabel(DATA.labels.error0, box.left + 16, box.top + 76, "left", 20, COLOR_INK);
+        }
+      }
+
+      if (stage === 8 || stage === 9 || stage === 10) {
+        drawNewton(box, axes, stage, u);
+      }
+
+      if (stage === 11 && u > 0.42) {
+        const t = ease(clamp((u - 0.42) / 0.58, 0, 1));
+        const y = yMap(box, market, axes.yMin, axes.yMax);
+        const x = xMap(box, iv, axes.xMin, axes.xMax);
+        const yCurve = yMap(box, callAt(iv), axes.yMin, axes.yMax);
+        const across = clamp(t / 0.45, 0, 1);
+        const down = clamp((t - 0.45) / 0.35, 0, 1);
+        drawDashed(box, box.left, y, lerp(box.left, x, across), y);
+        if (across >= 1) drawDot(box, iv, callAt(iv), axes, COLOR_B, 6.5);
+        if (down > 0) drawDashed(box, x, yCurve, x, lerp(yCurve, box.bottom, down));
+        if (t > 0.82) {
+          drawLabel(DATA.labels.iv, box.left + 18, box.top + 78, "left", 22, COLOR_INK);
+          drawLabel(DATA.labels.ivPrice, box.left + 18, box.top + 106, "left", 22, COLOR_INK);
+        }
+      }
+    }
+
+    function drawNewton(box, axes, stage, u) {
+      const index = stage === 8 ? 0 : stage === 9 ? 1 : 2;
+      const row = DATA.iterations[index];
+      const local = stage === 10 ? clamp((u - 0.34) / 0.66, 0, 1) : u;
+      drawDot(box, row.sigma, row.error, axes, COLOR_B, 5.5);
+      if (stage === 10 && u < 0.34) {
+        return;
+      }
+      if (index > 0) {
+        const fade = stage === 10 ? 0.18 : lerp(1, 0.18, ease(clamp(local / 0.18, 0, 1)));
+        const prev = DATA.iterations[index - 1];
+        drawTangent(box, axes, prev.sigma, fade);
+      }
+      const start = index > 0 ? 0.18 : 0;
+      const tanU = ease(clamp((local - start) / 0.34, 0, 1));
+      if (tanU > 0) {
+        const y0 = row.error;
+        const slope = row.vega;
+        const xEnd = lerp(row.sigma, row.nextSigma, tanU);
+        const yEnd = y0 + slope * (xEnd - row.sigma);
+        drawDashed(
+          box,
+          xMap(box, row.sigma, axes.xMin, axes.xMax),
+          yMap(box, y0, axes.yMin, axes.yMax),
+          xMap(box, xEnd, axes.xMin, axes.xMax),
+          yMap(box, yEnd, axes.yMin, axes.yMax),
+          1
+        );
+        drawDot(box, row.sigma, row.error, axes, COLOR_B, 5.5);
+      }
+      if (local > start + 0.34) {
+        drawDot(box, row.nextSigma, 0, axes, COLOR_B, 6);
+      }
+      const rise = ease(clamp((local - start - 0.50) / 0.28, 0, 1));
+      if (rise > 0) {
+        const x = xMap(box, row.nextSigma, axes.xMin, axes.xMax);
+        const yA = yMap(box, 0, axes.yMin, axes.yMax);
+        const yB = yMap(box, row.nextError, axes.yMin, axes.yMax);
+        drawDashed(box, x, yA, x, lerp(yA, yB, rise));
+        if (rise > 0.95) drawDot(box, row.nextSigma, row.nextError, axes, COLOR_A, 5.5);
+      }
+      if (local > 0.72) {
+        if (stage === 8) {
+          drawLabel(DATA.labels.sigma1, box.left + 16, box.top + 24, "left", 22, COLOR_INK);
+          drawLabel(DATA.labels.call1, box.left + 16, box.top + 50, "left", 20, COLOR_INK);
+        } else if (stage === 9) {
+          drawLabel(DATA.labels.sigma2, box.left + 16, box.top + 24, "left", 22, COLOR_INK);
+        } else {
+          drawLabel(DATA.labels.sigma3, box.left + 16, box.top + 24, "left", 22, COLOR_INK);
+        }
+      }
+    }
+
+    function visibleCurveUntil(stage, u) {
+      if (stage === 1) return ease(u) * 0.50;
+      return 0.50;
+    }
+
+    function draw() {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      const box = plotBox(w, h);
+      const u = state.done ? 1 : progress();
+      const axes = axesFor(state.stage, u);
+      drawGrid(box, axes);
+      drawCurve(box, axes, visibleCurveUntil(state.stage, u));
+      if (state.stage > 1 || u > 0) drawStageOverlay(box, axes, state.stage, u);
+    }
+
+    function tick(ts) {
+      if (!state.playing) {
+        state.lastTs = 0;
+        draw();
+        return;
+      }
+      if (!state.lastTs) state.lastTs = ts;
+      const dt = ts - state.lastTs;
+      state.lastTs = ts;
+      state.elapsed = Math.min(stageDuration(), state.elapsed + dt * state.speed);
+      if (state.elapsed >= stageDuration()) {
+        state.playing = false;
+        state.done = true;
+      }
+      draw();
+      if (state.playing) requestAnimationFrame(tick);
+    }
+
+    function play() {
+      if (state.done || state.elapsed >= stageDuration()) {
+        state.elapsed = 0;
+        state.done = false;
+      }
+      state.playing = true;
+      state.lastTs = 0;
+      requestAnimationFrame(tick);
+    }
+    function pause() {
+      state.playing = false;
+      draw();
+    }
+    function reset() {
+      state.playing = false;
+      state.stage = 1;
+      state.elapsed = 0;
+      state.done = false;
+      draw();
+    }
+    function replay() {
+      state.elapsed = 0;
+      state.done = false;
+      play();
+    }
+    function showCompleted(stage) {
+      state.playing = false;
+      state.stage = stage;
+      state.elapsed = stageDuration();
+      state.done = true;
+      draw();
+    }
+    function nextStage() {
+      if (!state.done && state.elapsed <= 0 && !state.playing) {
+        play();
+        return;
+      }
+      if (!state.done) {
+        state.playing = false;
+        state.elapsed = stageDuration();
+        state.done = true;
+        draw();
+        return;
+      }
+      if (state.stage < 11) {
+        state.stage += 1;
+        state.elapsed = 0;
+        state.done = false;
+        play();
+      }
+    }
+    function prevStage() {
+      if (!state.done && state.elapsed > 0) {
+        state.playing = false;
+        state.elapsed = 0;
+        state.done = false;
+        draw();
+        return;
+      }
+      if (state.stage > 1) showCompleted(state.stage - 1);
+      else reset();
+    }
+
+    document.getElementById("btn-play").onclick = play;
+    document.getElementById("btn-pause").onclick = pause;
+    document.getElementById("btn-reset").onclick = reset;
+    document.getElementById("btn-replay").onclick = replay;
+    document.getElementById("btn-back").onclick = prevStage;
+    document.getElementById("btn-next").onclick = nextStage;
+    document.getElementById("speed").oninput = function (event) {
+      state.speed = Number(event.target.value);
+      document.getElementById("speed-label").textContent = state.speed.toFixed(2) + "x";
+    };
+    document.getElementById("speed").value = String(state.speed);
+    document.getElementById("speed-label").textContent = Number(state.speed).toFixed(2) + "x";
+
+    if ((DATA.startStage || 1) > 1) {
+      state.stage = DATA.startStage;
+      state.elapsed = 0;
+      state.done = false;
+    }
+
+    let lastKeyAt = 0;
+    let lastKeyId = "";
+    function sendNav(action) {
+      try { window.parent.postMessage({ source: "quantart-nav", action: action }, "*"); } catch (err) {}
+    }
+    function onKey(event) {
+      const tag = (event.target && event.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const keyId = event.code || event.key || "";
+      const now = Date.now();
+      if (keyId && keyId === lastKeyId && now - lastKeyAt < 90) return;
+      lastKeyId = keyId;
+      lastKeyAt = now;
+      const stop = function () { if (event.preventDefault) event.preventDefault(); };
+      if (event.key === "h" || event.key === "H") {
+        stop(); sendNav("toggle");
+      } else if (event.key === "1" || event.code === "Digit1" || event.code === "Numpad1") {
+        stop(); sendNav("sim1");
+      } else if (event.key === "2" || event.code === "Digit2" || event.code === "Numpad2") {
+        stop(); sendNav("sim2");
+      } else if (event.key === "3" || event.code === "Digit3" || event.code === "Numpad3") {
+        stop(); sendNav("sim3");
+      } else if (event.key === "4" || event.code === "Digit4" || event.code === "Numpad4") {
+        stop(); sendNav("sim4");
+      } else if (event.key === "5" || event.code === "Digit5" || event.code === "Numpad5") {
+        stop(); sendNav("sim5");
+      } else if (event.key === "Escape" || event.code === "Escape") {
+        stop(); sendNav("exit");
+      } else if (event.code === "Space") {
+        stop();
+        if (state.playing) pause();
+        else play();
+      } else if (event.key === "r" || event.key === "R") {
+        reset();
+      } else if (event.key === "ArrowRight") {
+        stop(); nextStage();
+      } else if (event.key === "ArrowLeft") {
+        stop(); prevStage();
+      }
+    }
+    window.qaHandleKey = onKey;
+    window.qaShowCompleted = showCompleted;
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("message", function (event) {
+      if (!event.data || event.data.source !== "quantart-keys") return;
+      onKey(event.data);
+    });
+    window.addEventListener("resize", resize);
+    resize();
+    window.focus();
+    document.body.focus();
+    canvas.focus();
+  </script>
+</body>
+</html>

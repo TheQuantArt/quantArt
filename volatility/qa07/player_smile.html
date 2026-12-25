@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuantArt volatility smile</title>
+  <style>
+    html, body {
+      margin: 0; padding: 0; background: #ffffff; color: #1F2933;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif; overflow: hidden;
+    }
+    #wrap { width: 100%; background: #ffffff; }
+    #stage { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #ffffff; }
+    canvas { display: block; width: 100%; height: 100%; background: #ffffff; outline: none; }
+    body:focus, canvas:focus { outline: none; }
+    #controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px;
+      padding: 10px 4px 4px; background: #ffffff;
+    }
+    button {
+      appearance: none; border: 1px solid #E6E6E6; background: #ffffff; color: #1F2933;
+      font: 600 14px/1 "Segoe UI", Helvetica, Arial, sans-serif; padding: 8px 12px; cursor: pointer;
+    }
+    button.primary { background: #2E86AB; border-color: #2E86AB; color: #ffffff; }
+    label.speed { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-left: 6px; }
+    input[type="range"] { width: 120px; }
+    body.recording #controls { display: none; }
+  </style>
+</head>
+<body tabindex="0">
+  <div id="wrap">
+    <div id="stage"><canvas id="chart" tabindex="0"></canvas></div>
+    <div id="controls">
+      <button class="primary" id="btn-play" type="button">Play</button>
+      <button id="btn-pause" type="button">Pause</button>
+      <button id="btn-reset" type="button">Reset</button>
+      <button id="btn-replay" type="button">Replay</button>
+      <button id="btn-back" type="button">Previous</button>
+      <button id="btn-next" type="button">Next</button>
+      <label class="speed">Speed
+        <input id="speed" type="range" min="0.25" max="3" step="0.25" value="1" />
+        <span id="speed-label">1.00x</span>
+      </label>
+    </div>
+  </div>
+  <script>
+    const DATA = __PAYLOAD__;
+    const BLUE = "#2E86AB";
+    const BLUE_6 = "#4E97B5";
+    const BLUE_3 = "#7BB4C8";
+    const ORANGE = "#E94F37";
+    const INK = "#1F2933";
+    const GRID = "rgba(128,128,128,0.25)";
+    const FONT = '"Segoe UI", Helvetica, Arial, sans-serif';
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+    const BEATS = [
+      { id: 1, ms: 900 }, { id: 2, ms: 1800 }, { id: 3, ms: 1100 }, { id: 4, ms: 1100 },
+      { id: 5, ms: 1600 }, { id: 6, ms: 1200 }, { id: 7, ms: 1200 }, { id: 8, ms: 1200 },
+      { id: 9, ms: 1800 }, { id: 10, ms: 2200 }, { id: 11, ms: 1600 }, { id: 12, ms: 2600 },
+      { id: 13, ms: 1800 }, { id: 14, ms: 1800 }, { id: 15, ms: 2600 }, { id: 16, ms: 2400 },
+      { id: 17, ms: 2600 }
+    ];
+    const state = {
+      beat: DATA.startStage || 1,
+      elapsed: 0,
+      playing: false,
+      lastTs: 0,
+      speed: DATA.speed || 1,
+      done: false,
+      highlight: DATA.highlight || 7
+    };
+    if (DATA.recording) document.body.classList.add("recording");
+
+    function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function ease(t) { return t * t * (3 - 2 * t); }
+    function duration() { return BEATS[state.beat - 1].ms; }
+    function progress() { return state.done ? 1 : clamp(state.elapsed / duration(), 0, 1); }
+
+    function resize() {
+      const stage = document.getElementById("stage");
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const w = Math.max(640, stage.clientWidth);
+      const h = Math.max(360, stage.clientHeight);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      draw();
+    }
+
+    function box2d(w, h) {
+      return { left: 92, right: w - 54, top: 42, bottom: h - 74 };
+    }
+    function x2(box, strike) {
+      return box.left + ((strike - DATA.xMin) / (DATA.xMax - DATA.xMin)) * (box.right - box.left);
+    }
+    function y2(box, iv) {
+      return box.bottom - ((iv - DATA.yMin) / (DATA.yMax - DATA.yMin)) * (box.bottom - box.top);
+    }
+
+    function cameraFor(beat, u) {
+      if (beat < 12) return { depth: 0, mix: 0, sway: 0 };
+      if (beat === 12) {
+        const t = ease(u);
+        return { depth: t, mix: t, sway: 0 };
+      }
+      if (beat === 16) {
+        return { depth: 1, mix: 1, sway: Math.sin(ease(u) * Math.PI) * 18 };
+      }
+      if (beat === 17) {
+        const t = ease(u);
+        return { depth: 1 - t, mix: 1 - t, sway: 0 };
+      }
+      return { depth: 1, mix: 1, sway: 0 };
+    }
+
+    function project(box, strike, months, iv, cam) {
+      const sx = (strike - DATA.xMin) / (DATA.xMax - DATA.xMin);
+      const st = (months / DATA.tMax) * cam.depth;
+      const sz = (iv - DATA.zMin) / (DATA.zMax - DATA.zMin);
+      const originX = box.left + 28;
+      const originY = box.bottom - 18;
+      const xLen = (box.right - box.left) * 0.62;
+      const tLenX = (box.right - box.left) * 0.26 + cam.sway;
+      const tLenY = (box.bottom - box.top) * 0.28;
+      const zLen = (box.bottom - box.top) * 0.62;
+      const px = originX + sx * xLen + st * tLenX;
+      const py = originY - sz * zLen - st * tLenY;
+      return {
+        x: lerp(x2(box, strike), px, cam.mix),
+        y: lerp(y2(box, iv), py, cam.mix)
+      };
+    }
+
+    function drawAxes2D(box) {
+      ctx.save();
+      ctx.strokeStyle = GRID;
+      ctx.fillStyle = INK;
+      ctx.font = "16px " + FONT;
+      [0.20, 0.23, 0.26, 0.29, 0.32, 0.35].forEach(function (iv) {
+        const y = y2(box, iv);
+        ctx.beginPath(); ctx.moveTo(box.left, y); ctx.lineTo(box.right, y); ctx.stroke();
+        ctx.textAlign = "right"; ctx.textBaseline = "middle";
+        ctx.fillText(Math.round(iv * 100) + "%", box.left - 10, y);
+      });
+      [80, 90, 100, 110, 120].forEach(function (k) {
+        const x = x2(box, k);
+        ctx.beginPath(); ctx.moveTo(x, box.top); ctx.lineTo(x, box.bottom); ctx.stroke();
+        ctx.textAlign = "center"; ctx.textBaseline = "top";
+        ctx.fillText(String(k), x, box.bottom + 8);
+      });
+      ctx.strokeStyle = "#E6E6E6";
+      ctx.beginPath();
+      ctx.moveTo(box.left, box.top); ctx.lineTo(box.left, box.bottom); ctx.lineTo(box.right, box.bottom);
+      ctx.stroke();
+      ctx.fillStyle = INK;
+      ctx.font = "18px " + FONT;
+      ctx.textAlign = "center";
+      ctx.fillText("Strike ($)", (box.left + box.right) / 2, box.bottom + 34);
+      ctx.save();
+      ctx.translate(24, (box.top + box.bottom) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText("Implied volatility (%)", 0, 0);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawNote(lines, x, y, alpha) {
+      ctx.save();
+      ctx.globalAlpha = alpha == null ? 1 : alpha;
+      ctx.font = "18px " + FONT;
+      ctx.fillStyle = INK;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      lines.forEach(function (line, i) { ctx.fillText(line, x, y + i * 24); });
+      ctx.restore();
+    }
+
+    function drawDot(x, y, color, r) {
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x, y, r || 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawCurve2D(box, curve, color, until, width) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width || 2.6;
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      let started = false;
+      const last = curve.strikes[0] + until * (curve.strikes[curve.strikes.length - 1] - curve.strikes[0]);
+      for (let i = 0; i < curve.strikes.length; i++) {
+        if (curve.strikes[i] > last + 1e-9) break;
+        const x = x2(box, curve.strikes[i]);
+        const y = y2(box, curve.vols[i]);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function visibleBeats() {
+      return state.done ? state.beat : state.beat - 1;
+    }
+
+    function beatProgress(id) {
+      if (state.beat > id) return 1;
+      if (state.beat < id) return 0;
+      return progress();
+    }
+
+    function pointIv(kind, index, beat, u) {
+      const skew = DATA.skew[index].iv;
+      const smile = DATA.smile[index].iv;
+      if (beat < 10) return skew;
+      if (beat === 10) return lerp(skew, smile, ease(u));
+      if (beat === 11) return lerp(smile, skew, ease(u));
+      return skew;
+    }
+
+    function drawFlatLine(box, alpha, until) {
+      const y = y2(box, DATA.sigmaRef);
+      const x1 = lerp(box.left, box.right, until);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = ORANGE;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 6]);
+      ctx.beginPath();
+      ctx.moveTo(box.left, y);
+      ctx.lineTo(x1, y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function draw2D(box, beat, u) {
+      drawAxes2D(box);
+      const flatUntil = beat < 2 ? 0 : beat === 2 ? ease(u) : 1;
+      const flatAlpha = beat >= 11 ? (beat === 11 ? 1 - ease(u) : 0) : (beat >= 9 ? 0.38 : 0.95);
+      if (beat >= 17) {
+        drawFlatLine(box, ease(u), 1);
+      } else if (flatUntil > 0 && flatAlpha > 0.02) {
+        drawFlatLine(box, flatAlpha, flatUntil);
+        if (beat === 2 && u > 0.75 || beat > 2 && beat < 11) {
+          ctx.save();
+          ctx.globalAlpha = flatAlpha;
+          ctx.fillStyle = ORANGE;
+          ctx.font = "16px " + FONT;
+          ctx.textAlign = "left";
+          ctx.fillText("Black-Scholes: σ = 25%", box.left + 12, y2(box, DATA.sigmaRef) - 12);
+          ctx.restore();
+        }
+      }
+
+      const show110 = (beat > 1 || (beat === 1 && u > 0.15)) && beat < 10;
+      if (show110) {
+        drawDot(x2(box, 110), y2(box, DATA.skew[3].iv), BLUE, 6.5);
+        if (beat === 1 || beat === 2) {
+          drawNote(["K = $110", "Call price = " + DATA.skew[3].callLabel, "IV = 25%"], x2(box, 110) - 168, y2(box, 0.25) - 78, 1);
+        }
+      }
+
+      if ((beat > 3 || (beat === 3 && u > 0.2)) && beat < 10) {
+        const iv100 = beat < 5 ? DATA.sigmaRef : (beat === 5 ? lerp(DATA.sigmaRef, DATA.skew[2].iv, ease(u)) : DATA.skew[2].iv);
+        if (beat === 5) {
+          ctx.save();
+          ctx.strokeStyle = ORANGE;
+          ctx.setLineDash([5, 5]);
+          ctx.beginPath();
+          ctx.moveTo(x2(box, 100), y2(box, DATA.sigmaRef));
+          ctx.lineTo(x2(box, 100), y2(box, iv100));
+          ctx.stroke();
+          ctx.restore();
+        }
+        drawDot(x2(box, 100), y2(box, iv100), BLUE, 6.5);
+        if (beat === 3) {
+          drawNote(["K = $100", "Black-Scholes price = " + DATA.flatPrice100Label], box.left + 16, box.top + 12, ease(u));
+        }
+        if (beat === 4) {
+          drawNote(["K = $100", "Market price = " + DATA.skew[2].callLabel, "IV = ?"], box.left + 16, box.top + 12, ease(u));
+        }
+        if (beat === 5) {
+          drawNote(["K = $100", "Call price = " + DATA.skew[2].callLabel, "IV = 27%"], box.left + 16, box.top + 12, Math.max(0.25, u));
+        }
+      }
+
+      const reveals = [
+        { beat: 6, index: 1 },
+        { beat: 7, index: 0 },
+        { beat: 8, index: 4 }
+      ];
+      reveals.forEach(function (item) {
+        if (beat < 10 && (beat > item.beat || (beat === item.beat && u > 0.2))) {
+          const q = DATA.skew[item.index];
+          drawDot(x2(box, q.strike), y2(box, q.iv), BLUE, 6);
+          if (beat === item.beat) {
+            drawNote(
+              ["K = $" + q.strike.toFixed(0), "Call price = " + q.callLabel, "IV = " + q.ivLabel],
+              box.left + 16, box.top + 12, u < 0.75 ? 1 : 1 - (u - 0.75) / 0.25
+            );
+          }
+        }
+      });
+
+      if (beat > 5 && beat < 10) {
+        drawDot(x2(box, 100), y2(box, DATA.skew[2].iv), BLUE, 6.5);
+        drawDot(x2(box, 110), y2(box, DATA.skew[3].iv), BLUE, 6.5);
+      }
+
+      if (beat === 9 || beat > 9) {
+        const curve = { strikes: DATA.skewCurve.strikes, vols: DATA.skewCurve.vols.map(function (v, i) {
+          if (beat === 10) return lerp(DATA.skewCurve.vols[i], DATA.smileCurve.vols[i], ease(u));
+          if (beat === 11) return lerp(DATA.smileCurve.vols[i], DATA.skewCurve.vols[i], ease(u));
+          if (beat > 11 && beat < 17) return DATA.skewCurve.vols[i];
+          if (beat >= 17) return DATA.skewCurve.vols[i];
+          return v;
+        }) };
+        if (beat === 10 || (beat > 10 && beat < 11)) {
+          /* handled below */
+        }
+        const until = beat === 9 ? ease(u) : 1;
+        const color = BLUE;
+        if (beat >= 9 && beat < 12) drawCurve2D(box, beat === 9 ? DATA.skewCurve : curve, color, until, 2.7);
+        if (beat === 9 && u > 0.7) {
+          drawNote(["Negative volatility skew"], box.left + 16, box.top + 12, (u - 0.7) / 0.3);
+        }
+        if (beat === 10 && u > 0.7) {
+          drawNote(["Volatility smile", "Illustrative example"], box.left + 16, box.top + 12, (u - 0.7) / 0.3);
+        }
+      }
+
+      if (beat >= 10 && beat < 12) {
+        DATA.skew.forEach(function (q, i) {
+          const iv = pointIv("skew", i, beat, u);
+          drawDot(x2(box, q.strike), y2(box, iv), BLUE, 6);
+        });
+      }
+      if (beat === 11 && u >= 1) {
+        DATA.skew.forEach(function (q) { drawDot(x2(box, q.strike), y2(box, q.iv), BLUE, 6); });
+      }
+
+      if (beat >= 17) {
+        drawCurve2D(box, DATA.skewCurve, BLUE, 1, 2.7);
+        DATA.skew.forEach(function (q) {
+          drawDot(x2(box, q.strike), y2(box, q.iv), BLUE, 6);
+        });
+        drawDot(x2(box, 100), y2(box, DATA.skew[2].iv), BLUE, 7.5);
+        drawDot(x2(box, 110), y2(box, DATA.skew[3].iv), BLUE, 7.5);
+        if (u > 0.7) {
+          drawNote(["K = 100  →  27%", "K = 110  →  25%"], box.left + 16, box.top + 12, (u - 0.7) / 0.3);
+        }
+      }
+    }
+
+    function drawCurve3D(box, curve, months, cam, color, until, width) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width || 2.5;
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      let started = false;
+      const last = curve.strikes[0] + until * (curve.strikes[curve.strikes.length - 1] - curve.strikes[0]);
+      for (let i = 0; i < curve.strikes.length; i++) {
+        if (curve.strikes[i] > last + 1e-9) break;
+        const p = project(box, curve.strikes[i], months, curve.vols[i], cam);
+        if (!started) { ctx.moveTo(p.x, p.y); started = true; }
+        else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawAxes3D(box, cam) {
+      const origin = project(box, 75, 0, DATA.zMin, cam);
+      const xEnd = project(box, 125, 0, DATA.zMin, cam);
+      const tEnd = project(box, 75, 14, DATA.zMin, cam);
+      const zEnd = project(box, 75, 0, DATA.zMax, cam);
+      ctx.save();
+      ctx.strokeStyle = "rgba(31,41,51,0.62)";
+      ctx.fillStyle = INK;
+      ctx.lineWidth = 1.5;
+      ctx.font = "15px " + FONT;
+      ctx.beginPath(); ctx.moveTo(origin.x, origin.y); ctx.lineTo(xEnd.x, xEnd.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(origin.x, origin.y); ctx.lineTo(tEnd.x, tEnd.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(origin.x, origin.y); ctx.lineTo(zEnd.x, zEnd.y); ctx.stroke();
+      [80, 100, 120].forEach(function (k) {
+        const p = project(box, k, 0, DATA.zMin, cam);
+        ctx.textAlign = "center";
+        ctx.fillText(String(k), p.x, p.y + 18);
+      });
+      [3, 6, 12].forEach(function (m) {
+        const p = project(box, 75, m, DATA.zMin, cam);
+        ctx.textAlign = "right";
+        ctx.fillText(String(m), p.x - 10, p.y - 10);
+      });
+      const backL = project(box, 80, 12, DATA.zMin, cam);
+      const backR = project(box, 120, 12, DATA.zMin, cam);
+      ctx.save();
+      ctx.strokeStyle = "rgba(46,134,171,0.28)";
+      ctx.setLineDash([4, 5]);
+      ctx.beginPath(); ctx.moveTo(backL.x, backL.y); ctx.lineTo(backR.x, backR.y); ctx.stroke();
+      ctx.restore();
+      [0.20, 0.26, 0.32, 0.38].forEach(function (iv) {
+        const p = project(box, 75, 0, iv, cam);
+        ctx.textAlign = "right";
+        ctx.fillText(Math.round(iv * 100) + "%", p.x - 14, p.y + (iv <= DATA.zMin + 1e-9 ? 16 : 4));
+      });
+      ctx.textAlign = "center";
+      ctx.font = "16px " + FONT;
+      ctx.fillText("Strike ($)", (origin.x + xEnd.x) / 2, origin.y + 40);
+      const midT = project(box, 75, 7.2, DATA.zMin, cam);
+      ctx.save();
+      ctx.translate(midT.x - 58, midT.y - 42);
+      ctx.rotate(Math.atan2(tEnd.y - origin.y, tEnd.x - origin.x));
+      ctx.textAlign = "center";
+      ctx.fillText("Time to maturity (months)", 0, 0);
+      ctx.restore();
+      ctx.textAlign = "left";
+      ctx.fillText("Implied volatility (%)", zEnd.x + 8, zEnd.y - 12);
+      ctx.restore();
+    }
+
+    function surfaceColor(iv) {
+      const t = clamp((iv - 0.23) / 0.13, 0, 1);
+      const r = Math.round(lerp(186, 46, t));
+      const g = Math.round(lerp(214, 134, t));
+      const b = Math.round(lerp(226, 171, t));
+      return "rgba(" + r + "," + g + "," + b + ",0.55)";
+    }
+
+    function drawSurface(box, cam, until) {
+      const strikes = DATA.mesh.strikes;
+      const mats = DATA.mesh.maturities;
+      const vols = DATA.mesh.vols;
+      const maxJ = Math.max(1, Math.floor(until * (mats.length - 1)));
+      for (let j = 0; j < maxJ; j++) {
+        for (let i = 0; i < strikes.length - 1; i++) {
+          const p00 = project(box, strikes[i], mats[j] * 12, vols[j][i], cam);
+          const p10 = project(box, strikes[i + 1], mats[j] * 12, vols[j][i + 1], cam);
+          const p11 = project(box, strikes[i + 1], mats[j + 1] * 12, vols[j + 1][i + 1], cam);
+          const p01 = project(box, strikes[i], mats[j + 1] * 12, vols[j + 1][i], cam);
+          ctx.fillStyle = surfaceColor(0.25 * (vols[j][i] + vols[j][i + 1] + vols[j + 1][i] + vols[j + 1][i + 1]));
+          ctx.beginPath();
+          ctx.moveTo(p00.x, p00.y); ctx.lineTo(p10.x, p10.y); ctx.lineTo(p11.x, p11.y); ctx.lineTo(p01.x, p01.y);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+
+    function draw3D(box, beat, u) {
+      const cam = cameraFor(beat, beat === state.beat ? u : 1);
+      if (beat === 12 && cam.mix < 0.55) {
+        ctx.save();
+        ctx.globalAlpha = 1 - cam.mix / 0.55;
+        drawAxes2D(box);
+        ctx.restore();
+      }
+      if (beat === 17 && cam.mix < 0.55) {
+        ctx.save();
+        ctx.globalAlpha = 1 - cam.mix / 0.55;
+        drawAxes2D(box);
+        ctx.restore();
+      }
+      if (cam.mix > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = (beat === 12 || beat === 17) ? clamp((cam.mix - 0.28) / 0.72, 0, 1) : 1;
+        drawAxes3D(box, cam);
+        ctx.restore();
+      }
+      if (cam.mix > 0.02 || beat >= 12) {
+        ctx.save();
+        const surfUntil = beat < 15 ? 0 : beat === 15 ? ease(u) : (beat === 16 ? 1 : (beat === 17 ? 1 - ease(u) : 0));
+        if (surfUntil > 0) drawSurface(box, cam, surfUntil);
+        if (beat >= 12) {
+          drawCurve3D(box, DATA.sliceCurves["12m"], 12, cam, BLUE, 1, 2.8);
+          DATA.slices["12m"].forEach(function (q) {
+            const p = project(box, q.strike, 12, q.iv, cam);
+            const base = project(box, q.strike, 12, DATA.zMin, cam);
+            if (cam.depth > 0.18) {
+              ctx.save();
+              ctx.globalAlpha = clamp((cam.depth - 0.18) / 0.4, 0, 1);
+              ctx.strokeStyle = "rgba(46,134,171,0.28)";
+              ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(base.x, base.y); ctx.stroke();
+              ctx.restore();
+            }
+            drawDot(p.x, p.y, BLUE, 4.5);
+          });
+          ctx.save();
+          ctx.globalAlpha = clamp((cam.mix - 0.45) / 0.4, 0, 1);
+          ctx.fillStyle = BLUE; ctx.font = "16px " + FONT;
+          const lab = project(box, 122, 12, DATA.slices["12m"][4].iv, cam);
+          ctx.fillText("12 months", lab.x + 8, lab.y - 8);
+          ctx.restore();
+        }
+        if (beat >= 13) {
+          const until = beat === 13 ? ease(u) : 1;
+          const fade = beat === 17 ? 1 - ease(u) : 1;
+          ctx.save(); ctx.globalAlpha = fade;
+          drawCurve3D(box, DATA.sliceCurves["6m"], 6, cam, BLUE_6, until, 2.5);
+          if (until > 0.95) {
+            DATA.slices["6m"].forEach(function (q) {
+              const p = project(box, q.strike, 6, q.iv, cam);
+              drawDot(p.x, p.y, BLUE_6, 4.2);
+            });
+            const lab = project(box, 122, 6, DATA.slices["6m"][4].iv, cam);
+            ctx.fillStyle = BLUE_6; ctx.font = "16px " + FONT;
+            ctx.fillText("6 months", lab.x + 8, lab.y - 8);
+          }
+          ctx.restore();
+        }
+        if (beat >= 14) {
+          const until = beat === 14 ? ease(u) : 1;
+          const fade = beat === 17 ? 1 - ease(u) : 1;
+          ctx.save(); ctx.globalAlpha = fade;
+          drawCurve3D(box, DATA.sliceCurves["3m"], 3, cam, BLUE_3, until, 2.5);
+          if (until > 0.95) {
+            DATA.slices["3m"].forEach(function (q) {
+              const p = project(box, q.strike, 3, q.iv, cam);
+              drawDot(p.x, p.y, BLUE_3, 4.2);
+            });
+            const lab = project(box, 122, 3, DATA.slices["3m"][4].iv, cam);
+            ctx.fillStyle = BLUE_3; ctx.font = "16px " + FONT;
+            ctx.fillText("3 months", lab.x + 8, lab.y - 8);
+          }
+          ctx.restore();
+        }
+        if (beat === 15 && u > 0.75 || beat === 16) {
+          ctx.fillStyle = INK; ctx.font = "20px " + FONT; ctx.textAlign = "left";
+          ctx.fillText("σ_imp(K,T)", box.left + 118, box.top + 10);
+        }
+        if (beat === 16 || (beat === 17 && u < 0.35)) {
+          const pt = DATA.points[state.highlight] || DATA.points[7];
+          const p = project(box, pt.strike, pt.maturity * 12, pt.iv, cam);
+          const floor = project(box, pt.strike, pt.maturity * 12, DATA.zMin, cam);
+          const px = project(box, pt.strike, 0, DATA.zMin, cam);
+          const ptm = project(box, 75, pt.maturity * 12, DATA.zMin, cam);
+          const pz = project(box, 75, 0, pt.iv, cam);
+          ctx.save();
+          ctx.strokeStyle = ORANGE;
+          ctx.setLineDash([5, 5]);
+          ctx.globalAlpha = beat === 16 ? Math.max(0.35, u) : 1 - u;
+          ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(floor.x, floor.y); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(floor.x, floor.y); ctx.lineTo(px.x, px.y); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(floor.x, floor.y); ctx.lineTo(ptm.x, ptm.y); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(pz.x, pz.y); ctx.stroke();
+          ctx.restore();
+          drawDot(p.x, p.y, ORANGE, 6);
+          drawNote([pt.label], box.left + 118, box.top + 38, 1);
+        }
+        ctx.restore();
+      }
+      if (beat === 17 && cam.mix < 0.15) {
+        drawAxes2D(box);
+        drawCurve2D(box, DATA.skewCurve, BLUE, 1, 2.7);
+        DATA.skew.forEach(function (q) { drawDot(x2(box, q.strike), y2(box, q.iv), BLUE, 6); });
+      }
+    }
+
+    function draw() {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      const box = box2d(w, h);
+      const u = progress();
+      if (state.beat <= 11 || (state.beat === 12 && u === 0 && !state.playing && !state.done)) {
+        draw2D(box, state.beat, u);
+      } else if (state.beat === 17 && state.done) {
+        draw2D(box, 17, 1);
+      } else {
+        draw3D(box, state.beat, u);
+      }
+    }
+
+    function tick(ts) {
+      if (!state.playing) { state.lastTs = 0; draw(); return; }
+      if (!state.lastTs) state.lastTs = ts;
+      const dt = ts - state.lastTs;
+      state.lastTs = ts;
+      state.elapsed = Math.min(duration(), state.elapsed + dt * state.speed);
+      if (state.elapsed >= duration()) { state.playing = false; state.done = true; }
+      draw();
+      if (state.playing) requestAnimationFrame(tick);
+    }
+    function play() {
+      if (state.done || state.elapsed >= duration()) { state.elapsed = 0; state.done = false; }
+      state.playing = true; state.lastTs = 0; requestAnimationFrame(tick);
+    }
+    function pause() { state.playing = false; draw(); }
+    function reset() {
+      state.playing = false; state.beat = 1; state.elapsed = 0; state.done = false; draw();
+    }
+    function replay() { state.elapsed = 0; state.done = false; play(); }
+    function showCompleted(beat) {
+      state.playing = false; state.beat = beat; state.elapsed = duration(); state.done = true; draw();
+    }
+    function nextBeat() {
+      if (!state.done && state.elapsed <= 0 && !state.playing) { play(); return; }
+      if (!state.done) { state.playing = false; state.elapsed = duration(); state.done = true; draw(); return; }
+      if (state.beat < 17) { state.beat += 1; state.elapsed = 0; state.done = false; play(); }
+    }
+    function prevBeat() {
+      if (!state.done && state.elapsed > 0) { state.playing = false; state.elapsed = 0; state.done = false; draw(); return; }
+      if (state.beat > 1) showCompleted(state.beat - 1);
+      else reset();
+    }
+    function cycleHighlight(dir) {
+      if (state.beat !== 16) return;
+      state.highlight = (state.highlight + dir + DATA.points.length) % DATA.points.length;
+      draw();
+    }
+
+    document.getElementById("btn-play").onclick = play;
+    document.getElementById("btn-pause").onclick = pause;
+    document.getElementById("btn-reset").onclick = reset;
+    document.getElementById("btn-replay").onclick = replay;
+    document.getElementById("btn-back").onclick = prevBeat;
+    document.getElementById("btn-next").onclick = nextBeat;
+    document.getElementById("speed").oninput = function (event) {
+      state.speed = Number(event.target.value);
+      document.getElementById("speed-label").textContent = state.speed.toFixed(2) + "x";
+    };
+    document.getElementById("speed").value = String(state.speed);
+    document.getElementById("speed-label").textContent = Number(state.speed).toFixed(2) + "x";
+
+    if ((DATA.startStage || 1) > 1) {
+      state.beat = DATA.startStage;
+      state.elapsed = 0;
+      state.done = false;
+    }
+
+    let lastKeyAt = 0, lastKeyId = "";
+    function sendNav(action) {
+      try { window.parent.postMessage({ source: "quantart-nav", action: action }, "*"); } catch (err) {}
+    }
+    function onKey(event) {
+      const tag = (event.target && event.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const keyId = event.code || event.key || "";
+      const now = Date.now();
+      if (keyId && keyId === lastKeyId && now - lastKeyAt < 90) return;
+      lastKeyId = keyId; lastKeyAt = now;
+      const stop = function () { if (event.preventDefault) event.preventDefault(); };
+      if (event.key === "h" || event.key === "H") { stop(); sendNav("toggle"); }
+      else if (event.key === "1" || event.code === "Digit1" || event.code === "Numpad1") { stop(); sendNav("sim1"); }
+      else if (event.key === "2" || event.code === "Digit2" || event.code === "Numpad2") { stop(); sendNav("sim2"); }
+      else if (event.key === "3" || event.code === "Digit3" || event.code === "Numpad3") { stop(); sendNav("sim3"); }
+      else if (event.key === "4" || event.code === "Digit4" || event.code === "Numpad4") { stop(); sendNav("sim4"); }
+      else if (event.key === "5" || event.code === "Digit5" || event.code === "Numpad5") { stop(); sendNav("sim5"); }
+      else if (event.key === "Escape" || event.code === "Escape") { stop(); sendNav("exit"); }
+      else if (event.code === "Space") { stop(); if (state.playing) pause(); else play(); }
+      else if (event.key === "r" || event.key === "R") reset();
+      else if (event.key === "ArrowRight") { stop(); nextBeat(); }
+      else if (event.key === "ArrowLeft") { stop(); prevBeat(); }
+      else if (event.key === "ArrowUp") { stop(); cycleHighlight(1); }
+      else if (event.key === "ArrowDown") { stop(); cycleHighlight(-1); }
+    }
+    window.qaHandleKey = onKey;
+    window.qaShowCompleted = showCompleted;
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("message", function (event) {
+      if (!event.data || event.data.source !== "quantart-keys") return;
+      onKey(event.data);
+    });
+    window.addEventListener("resize", resize);
+    resize();
+    window.focus();
+    document.body.focus();
+    canvas.focus();
+  </script>
+</body>
+</html>

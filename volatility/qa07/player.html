@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuantArt volatility</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      color: #1F2933;
+      font-family: "Segoe UI", Helvetica, Arial, sans-serif;
+      overflow: hidden;
+    }
+    #wrap {
+      width: 100%;
+      background: #ffffff;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #ffffff;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #ffffff;
+      outline: none;
+    }
+    body:focus, canvas:focus {
+      outline: none;
+    }
+    #controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+      padding: 10px 4px 4px;
+      background: #ffffff;
+    }
+    button {
+      appearance: none;
+      border: 1px solid #E6E6E6;
+      background: #ffffff;
+      color: #1F2933;
+      font: 600 14px/1 "Segoe UI", Helvetica, Arial, sans-serif;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #2E86AB;
+      border-color: #2E86AB;
+      color: #ffffff;
+    }
+    label.speed {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      color: #1F2933;
+      margin-left: 6px;
+    }
+    input[type="range"] {
+      width: 120px;
+    }
+    #day-wrap {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      color: #1F2933;
+      margin-left: 6px;
+    }
+    #day-slider {
+      width: 180px;
+    }
+    body.recording #controls {
+      display: none;
+    }
+    body.recording #stage {
+      aspect-ratio: 16 / 9;
+    }
+  </style>
+</head>
+<body tabindex="0">
+  <div id="wrap">
+    <div id="stage">
+      <canvas id="chart" tabindex="0"></canvas>
+    </div>
+    <div id="controls">
+      <button class="primary" id="btn-play" type="button">Play</button>
+      <button id="btn-pause" type="button">Pause</button>
+      <button id="btn-reset" type="button">Reset</button>
+      <button id="btn-replay" type="button">Replay</button>
+      <button id="btn-back" type="button">Previous</button>
+      <button id="btn-next" type="button">Next</button>
+      <button id="btn-extra" type="button"></button>
+      <label class="speed" id="day-wrap">Window
+        <input id="day-slider" type="range" min="20" max="20" step="1" value="20" />
+        <span id="day-label"></span>
+      </label>
+      <label class="speed">Speed
+        <input id="speed" type="range" min="0.25" max="3" step="0.25" value="1" />
+        <span id="speed-label">1.00x</span>
+      </label>
+    </div>
+  </div>
+  <script>
+    const DATA = __PAYLOAD__;
+    const COLOR_A = "#2E86AB";
+    const COLOR_B = "#E94F37";
+    const COLOR_INK = "#1F2933";
+    const COLOR_GRID = "rgba(128,128,128,0.25)";
+    const COLOR_LINE = "#E6E6E6";
+    const COLOR_REF = "rgba(31,41,51,0.28)";
+    const FONT = '"Segoe UI", Helvetica, Arial, sans-serif';
+    const canvas = document.getElementById("chart");
+    const ctx = canvas.getContext("2d");
+    const extraBtn = document.getElementById("btn-extra");
+
+    const state = {
+      playing: false,
+      speed: DATA.speed || 1,
+      elapsed: 0,
+      lastTs: 0,
+      simultaneous: !!DATA.simultaneous,
+      showVol: false,
+      showTrueVol: false,
+    };
+
+    if (DATA.recording) document.body.classList.add("recording");
+    extraBtn.textContent = "Reveal volatility";
+    if (DATA.mode !== "what") extraBtn.style.display = "none";
+    const dayWrap = document.getElementById("day-wrap");
+    const daySlider = document.getElementById("day-slider");
+    const dayLabel = document.getElementById("day-label");
+    if (DATA.mode === "hist") {
+      dayWrap.style.display = "flex";
+      daySlider.min = String(DATA.window);
+      daySlider.max = String(DATA.prices.length - 1);
+      daySlider.value = String(DATA.window);
+    }
+
+    function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    function resize() {
+      const stage = document.getElementById("stage");
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const w = Math.max(640, stage.clientWidth);
+      const h = Math.max(360, stage.clientHeight);
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      draw();
+    }
+
+    function niceTicks(min, max, count) {
+      const span = max - min;
+      const raw = span / Math.max(count, 1);
+      const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+      const residual = raw / mag;
+      let step = mag;
+      if (residual >= 7.5) step = 10 * mag;
+      else if (residual >= 3.5) step = 5 * mag;
+      else if (residual >= 1.5) step = 2 * mag;
+      const start = Math.ceil(min / step) * step;
+      const ticks = [];
+      for (let v = start; v <= max + 1e-9; v += step) ticks.push(v);
+      return ticks;
+    }
+
+    function plotBox(width, height, top, bottom) {
+      return {
+        left: 78,
+        right: width - 36,
+        top: top,
+        bottom: bottom,
+      };
+    }
+
+    function xMap(box, day) {
+      return box.left + (day / 252) * (box.right - box.left);
+    }
+    function yMap(box, value, yMin, yMax) {
+      return box.bottom - ((value - yMin) / (yMax - yMin)) * (box.bottom - box.top);
+    }
+
+    function drawGrid(box, xTicks, yTicks, yMin, yMax, xTitle, yTitle, yFormat) {
+      ctx.save();
+      ctx.strokeStyle = COLOR_GRID;
+      ctx.lineWidth = 1;
+      ctx.fillStyle = COLOR_INK;
+      ctx.font = "16px " + FONT;
+      yTicks.forEach(function (yv) {
+        const y = yMap(box, yv, yMin, yMax);
+        ctx.beginPath();
+        ctx.moveTo(box.left, y);
+        ctx.lineTo(box.right, y);
+        ctx.stroke();
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(yFormat(yv), box.left - 10, y);
+      });
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      xTicks.forEach(function (xv) {
+        const x = xMap(box, xv);
+        ctx.beginPath();
+        ctx.moveTo(x, box.top);
+        ctx.lineTo(x, box.bottom);
+        ctx.stroke();
+        ctx.fillText(String(xv), x, box.bottom + 8);
+      });
+      ctx.strokeStyle = COLOR_LINE;
+      ctx.beginPath();
+      ctx.moveTo(box.left, box.top);
+      ctx.lineTo(box.left, box.bottom);
+      ctx.lineTo(box.right, box.bottom);
+      ctx.stroke();
+      ctx.fillStyle = COLOR_INK;
+      ctx.font = "18px " + FONT;
+      ctx.textAlign = "center";
+      ctx.fillText(xTitle, (box.left + box.right) / 2, box.bottom + 32);
+      ctx.save();
+      ctx.translate(22, (box.top + box.bottom) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(yTitle, 0, 0);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawSeries(box, days, values, until, color, width, yMin, yMax) {
+      const n = Math.max(0, Math.min(values.length - 1, until));
+      if (n < 0) return;
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(xMap(box, days[0]), yMap(box, values[0], yMin, yMax));
+      const lastFull = Math.floor(n);
+      for (let i = 1; i <= lastFull; i++) {
+        ctx.lineTo(xMap(box, days[i]), yMap(box, values[i], yMin, yMax));
+      }
+      if (n > lastFull && lastFull + 1 < values.length) {
+        const t = n - lastFull;
+        const x = lerp(days[lastFull], days[lastFull + 1], t);
+        const y = lerp(values[lastFull], values[lastFull + 1], t);
+        ctx.lineTo(xMap(box, x), yMap(box, y, yMin, yMax));
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawPoint(box, day, value, color, yMin, yMax, radius) {
+      ctx.save();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(xMap(box, day), yMap(box, value, yMin, yMax), radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function whatTimeline() {
+      if (state.simultaneous) {
+        return { hold: 700, drawA: 4200, drawB: 4200, together: true, total: 5600 };
+      }
+      return { hold: 700, drawA: 3200, drawB: 3200, together: false, total: 7800 };
+    }
+
+    function whatProgress() {
+      const tl = whatTimeline();
+      const t = state.elapsed;
+      let a = 0;
+      let b = 0;
+      let showReturn = false;
+      if (t <= tl.hold) {
+        a = 0;
+        b = 0;
+      } else if (tl.together) {
+        const u = clamp((t - tl.hold) / tl.drawA, 0, 1);
+        a = u * 252;
+        b = u * 252;
+        showReturn = u >= 1;
+      } else if (t <= tl.hold + tl.drawA) {
+        a = clamp((t - tl.hold) / tl.drawA, 0, 1) * 252;
+      } else if (t <= tl.hold + tl.drawA + tl.drawB) {
+        a = 252;
+        b = clamp((t - tl.hold - tl.drawA) / tl.drawB, 0, 1) * 252;
+        showReturn = b >= 252;
+      } else {
+        a = 252;
+        b = 252;
+        showReturn = true;
+      }
+      return { a: a, b: b, showReturn: showReturn };
+    }
+
+    function histPlotBox(width, height, top, bottom) {
+      return {
+        left: 108,
+        right: width - 36,
+        top: top,
+        bottom: bottom,
+      };
+    }
+
+    function histLastIndex() {
+      return DATA.prices.length - 1;
+    }
+
+    function histXMap(box, index) {
+      const last = Math.max(histLastIndex(), 1);
+      return box.left + (index / last) * (box.right - box.left);
+    }
+
+    function histTimeline() {
+      return { total: DATA.durationMs || 20000 };
+    }
+
+    function histElapsedForDay(day) {
+      const window = DATA.window;
+      const span = Math.max(histLastIndex() - window, 1);
+      const u = clamp((day - window) / span, 0, 1);
+      return u * histTimeline().total;
+    }
+
+    function histState() {
+      const window = DATA.window;
+      const last = histLastIndex();
+      const total = histTimeline().total;
+      const u = total <= 0 ? 1 : clamp(state.elapsed / total, 0, 1);
+      const day = window + u * (last - window);
+      return { day: day, showVol: true };
+    }
+
+    function drawHistGrid(box, yTicks, yMin, yMax, xTitle, yTitle, yFormat) {
+      ctx.save();
+      ctx.strokeStyle = COLOR_GRID;
+      ctx.lineWidth = 1;
+      ctx.fillStyle = COLOR_INK;
+      ctx.font = "15px " + FONT;
+      yTicks.forEach(function (yv) {
+        const y = yMap(box, yv, yMin, yMax);
+        ctx.beginPath();
+        ctx.moveTo(box.left, y);
+        ctx.lineTo(box.right, y);
+        ctx.stroke();
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(yFormat(yv), box.left - 10, y);
+      });
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      const ticks = DATA.xTickIndices || [];
+      const labels = DATA.xTickLabels || [];
+      ticks.forEach(function (xv, i) {
+        const x = histXMap(box, xv);
+        ctx.beginPath();
+        ctx.moveTo(x, box.top);
+        ctx.lineTo(x, box.bottom);
+        ctx.stroke();
+        ctx.fillText(labels[i] || "", x, box.bottom + 8);
+      });
+      ctx.strokeStyle = COLOR_LINE;
+      ctx.beginPath();
+      ctx.moveTo(box.left, box.top);
+      ctx.lineTo(box.left, box.bottom);
+      ctx.lineTo(box.right, box.bottom);
+      ctx.stroke();
+      ctx.fillStyle = COLOR_INK;
+      ctx.font = "17px " + FONT;
+      ctx.textAlign = "center";
+      if (xTitle) ctx.fillText(xTitle, (box.left + box.right) / 2, box.bottom + 30);
+      ctx.save();
+      ctx.translate(22, (box.top + box.bottom) / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText(yTitle, 0, 0);
+      ctx.restore();
+      ctx.restore();
+    }
+
+    function drawHistSeries(box, values, until, color, width, yMin, yMax, startIndex) {
+      const first = Math.max(0, startIndex || 0);
+      const n = Math.max(first, Math.min(values.length - 1, until));
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      let started = false;
+      const lastFull = Math.floor(n);
+      for (let i = first; i <= lastFull; i++) {
+        const value = values[i];
+        if (value == null || !isFinite(value)) continue;
+        const x = histXMap(box, i);
+        const y = yMap(box, value, yMin, yMax);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      if (started && n > lastFull && lastFull + 1 < values.length) {
+        const v0 = values[lastFull];
+        const v1 = values[lastFull + 1];
+        if (v0 != null && isFinite(v0) && v1 != null && isFinite(v1)) {
+          const t = n - lastFull;
+          ctx.lineTo(histXMap(box, lerp(lastFull, lastFull + 1, t)), yMap(box, lerp(v0, v1, t), yMin, yMax));
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawWhat() {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      const box = plotBox(w, h, 36, h - 78);
+      const yMin = DATA.yMin;
+      const yMax = DATA.yMax;
+      const xTicks = [0, 42, 84, 126, 168, 210, 252];
+      const yTicks = niceTicks(yMin, yMax, 6);
+      drawGrid(box, xTicks, yTicks, yMin, yMax, "Trading days", "Stock price ($)", function (v) {
+        return "$" + Math.round(v);
+      });
+
+      ctx.save();
+      ctx.strokeStyle = COLOR_REF;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([5, 5]);
+      const y100 = yMap(box, 100, yMin, yMax);
+      ctx.beginPath();
+      ctx.moveTo(box.left, y100);
+      ctx.lineTo(box.right, y100);
+      ctx.stroke();
+      ctx.restore();
+
+      const prog = whatProgress();
+      drawPoint(box, 0, 100, COLOR_A, yMin, yMax, 5.5);
+      if (prog.a > 0) drawSeries(box, DATA.days, DATA.stockA, prog.a, COLOR_A, 2.6, yMin, yMax);
+      if (prog.b > 0) {
+        drawPoint(box, 0, 100, COLOR_B, yMin, yMax, 5.5);
+        drawSeries(box, DATA.days, DATA.stockB, prog.b, COLOR_B, 2.6, yMin, yMax);
+      }
+
+      ctx.font = "16px " + FONT;
+      ctx.fillStyle = COLOR_INK;
+      ctx.textAlign = "left";
+      ctx.fillText("$100", xMap(box, 0) + 10, yMap(box, 100, yMin, yMax) - 12);
+
+      if (prog.a >= 252) {
+        drawPoint(box, 252, 110, COLOR_A, yMin, yMax, 5.5);
+      }
+      if (prog.b >= 252) {
+        drawPoint(box, 252, 110, COLOR_B, yMin, yMax, 5.5);
+        ctx.fillStyle = COLOR_INK;
+        ctx.textAlign = "right";
+        ctx.fillText("$110", xMap(box, 252) - 10, yMap(box, 110, yMin, yMax) - 14);
+      }
+
+      if (prog.showReturn) {
+        ctx.font = "600 22px " + FONT;
+        ctx.fillStyle = COLOR_INK;
+        ctx.textAlign = "left";
+        ctx.fillText("Same annual return: +10%", box.left + 16, box.top + 28);
+      }
+
+      ctx.font = "16px " + FONT;
+      ctx.textAlign = "left";
+      if (prog.a > 0) {
+        ctx.fillStyle = COLOR_A;
+        ctx.fillText(state.showVol ? "Stock A    10%" : "Stock A", box.left + 16, box.top + (prog.showReturn ? 58 : 28));
+      }
+      if (prog.b > 0) {
+        ctx.fillStyle = COLOR_B;
+        ctx.fillText(state.showVol ? "Stock B    35%" : "Stock B", box.left + 16, box.top + (prog.showReturn ? 80 : 50));
+      }
+    }
+
+    function drawHist() {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+
+      const topBox = histPlotBox(w, h, 26, h * 0.47);
+      const botBox = histPlotBox(w, h, h * 0.62, h - 58);
+      const hs = histState();
+      const day = hs.day;
+      const window = DATA.window;
+      const lastIndex = histLastIndex();
+      const shownDay = Math.min(lastIndex, Math.max(window, Math.round(day)));
+
+      drawHistGrid(topBox, niceTicks(DATA.priceMin, DATA.priceMax, 5), DATA.priceMin, DATA.priceMax, "", "Stock price (USD)", function (v) {
+        return "$" + Math.round(v);
+      });
+      drawHistSeries(topBox, DATA.prices, lastIndex, COLOR_A, 2.5, DATA.priceMin, DATA.priceMax, 0);
+
+      const x0 = histXMap(topBox, day - window);
+      const x1 = histXMap(topBox, day);
+      ctx.save();
+      ctx.fillStyle = "rgba(242, 140, 40, 0.22)";
+      ctx.fillRect(x0, topBox.top, Math.max(1, x1 - x0), topBox.bottom - topBox.top);
+      ctx.restore();
+      drawHistSeries(topBox, DATA.prices, lastIndex, COLOR_A, 2.5, DATA.priceMin, DATA.priceMax, 0);
+
+      drawHistGrid(botBox, niceTicks(DATA.volMin, DATA.volMax, 5), DATA.volMin, DATA.volMax, "Date", "Historical volatility", function (v) {
+        return Math.round(v * 100) + "%";
+      });
+
+      drawHistSeries(botBox, DATA.histVol, day, COLOR_A, 2.6, DATA.volMin, DATA.volMax, window);
+      const lastVol = DATA.histVol[Math.min(lastIndex, Math.floor(day))];
+      if (lastVol != null && isFinite(lastVol)) {
+        ctx.save();
+        ctx.fillStyle = COLOR_A;
+        ctx.beginPath();
+        ctx.arc(
+          histXMap(botBox, Math.min(day, lastIndex)),
+          yMap(botBox, (Math.floor(day) < lastIndex && DATA.histVol[Math.floor(day) + 1] != null)
+            ? lerp(lastVol, DATA.histVol[Math.floor(day) + 1], day - Math.floor(day))
+            : lastVol, DATA.volMin, DATA.volMax),
+          4.5,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+        ctx.restore();
+      }
+
+      const displayVol = DATA.histVol[shownDay];
+      if (displayVol != null && isFinite(displayVol)) {
+        ctx.save();
+        ctx.font = "600 18px " + FONT;
+        ctx.fillStyle = COLOR_INK;
+        ctx.textAlign = "right";
+        ctx.fillText("Historical volatility  " + (displayVol * 100).toFixed(1) + "%", botBox.right, topBox.bottom + 42);
+        ctx.font = "14px " + FONT;
+        ctx.fillStyle = "rgba(31,41,51,0.72)";
+        const startDate = DATA.dates[shownDay - window] || "";
+        const endDate = DATA.dates[shownDay] || "";
+        ctx.fillText(startDate + "  →  " + endDate, botBox.right, topBox.bottom + 62);
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.font = "12px " + FONT;
+      ctx.fillStyle = "rgba(31,41,51,0.42)";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(DATA.source || "NVIDIA adjusted close, Yahoo Finance", 16, h - 8);
+      ctx.restore();
+
+      if (daySlider && DATA.mode === "hist") {
+        daySlider.value = String(shownDay);
+        if (dayLabel) dayLabel.textContent = DATA.dates[shownDay] || "";
+      }
+    }
+
+    function draw() {
+      if (DATA.mode === "what") drawWhat();
+      else drawHist();
+    }
+
+    function maxElapsed() {
+      if (DATA.mode === "what") return whatTimeline().total;
+      return histTimeline().total;
+    }
+
+    function tick(ts) {
+      if (!state.playing) {
+        state.lastTs = 0;
+        draw();
+        return;
+      }
+      if (!state.lastTs) state.lastTs = ts;
+      const dt = ts - state.lastTs;
+      state.lastTs = ts;
+      state.elapsed = Math.min(maxElapsed(), state.elapsed + dt * state.speed);
+      if (state.elapsed >= maxElapsed()) state.playing = false;
+      draw();
+      if (state.playing) requestAnimationFrame(tick);
+    }
+
+    function play() {
+      if (state.elapsed >= maxElapsed()) state.elapsed = 0;
+      state.playing = true;
+      state.lastTs = 0;
+      requestAnimationFrame(tick);
+    }
+    function pause() {
+      state.playing = false;
+      draw();
+    }
+    function reset() {
+      state.playing = false;
+      state.elapsed = 0;
+      state.showVol = false;
+      state.showTrueVol = false;
+      draw();
+    }
+    function replay() {
+      reset();
+      play();
+    }
+
+    function snapTimes() {
+      if (DATA.mode === "what") {
+        const tl = whatTimeline();
+        if (tl.together) return [0, tl.total];
+        return [0, tl.hold + tl.drawA, tl.total];
+      }
+      return [0, maxElapsed()];
+    }
+
+    function step(dir) {
+      state.playing = false;
+      if (DATA.mode === "hist") {
+        const current = Math.round(histState().day);
+        const next = clamp(current + dir, DATA.window, histLastIndex());
+        state.elapsed = histElapsedForDay(next);
+        draw();
+        return;
+      }
+      const marks = snapTimes();
+      if (dir > 0) {
+        const next = marks.find(function (t) { return t > state.elapsed + 8; });
+        state.elapsed = next == null ? maxElapsed() : next;
+        if (DATA.mode === "what" && state.elapsed >= maxElapsed() && state.showVol === false) {
+          /* stay on the return annotation; volatility is a separate reveal */
+        }
+      } else {
+        const prev = marks.slice().reverse().find(function (t) { return t < state.elapsed - 8; });
+        state.elapsed = prev == null ? 0 : prev;
+      }
+      draw();
+    }
+
+    function toggleExtra() {
+      if (DATA.mode === "what") state.showVol = !state.showVol;
+      draw();
+    }
+
+    document.getElementById("btn-play").onclick = play;
+    document.getElementById("btn-pause").onclick = pause;
+    document.getElementById("btn-reset").onclick = reset;
+    document.getElementById("btn-replay").onclick = replay;
+    document.getElementById("btn-back").onclick = function () { step(-1); };
+    document.getElementById("btn-next").onclick = function () { step(1); };
+    extraBtn.onclick = toggleExtra;
+    if (daySlider) {
+      daySlider.oninput = function (event) {
+        if (DATA.mode !== "hist") return;
+        state.playing = false;
+        const day = Number(event.target.value);
+        state.elapsed = histElapsedForDay(day);
+        draw();
+      };
+    }
+    document.getElementById("speed").oninput = function (event) {
+      state.speed = Number(event.target.value);
+      document.getElementById("speed-label").textContent = state.speed.toFixed(2) + "x";
+    };
+    document.getElementById("speed").value = String(state.speed);
+    document.getElementById("speed-label").textContent = Number(state.speed).toFixed(2) + "x";
+
+    let lastKeyAt = 0;
+    let lastKeyId = "";
+    function sendNav(action) {
+      try {
+        window.parent.postMessage({ source: "quantart-nav", action: action }, "*");
+      } catch (err) {}
+    }
+    function onKey(event) {
+      const tag = (event.target && event.target.tagName) || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const keyId = event.code || event.key || "";
+      const now = Date.now();
+      if (keyId && keyId === lastKeyId && now - lastKeyAt < 90) return;
+      lastKeyId = keyId;
+      lastKeyAt = now;
+      const stop = function () {
+        if (event.preventDefault) event.preventDefault();
+      };
+      if (event.key === "h" || event.key === "H") {
+        stop();
+        sendNav("toggle");
+      } else if (event.key === "1" || event.code === "Digit1" || event.code === "Numpad1") {
+        stop();
+        sendNav("sim1");
+      } else if (event.key === "2" || event.code === "Digit2" || event.code === "Numpad2") {
+        stop();
+        sendNav("sim2");
+      } else if (event.key === "3" || event.code === "Digit3" || event.code === "Numpad3") {
+        stop();
+        sendNav("sim3");
+      } else if (event.key === "4" || event.code === "Digit4" || event.code === "Numpad4") {
+        stop();
+        sendNav("sim4");
+      } else if (event.key === "5" || event.code === "Digit5" || event.code === "Numpad5") {
+        stop();
+        sendNav("sim5");
+      } else if (event.key === "Escape" || event.code === "Escape") {
+        stop();
+        sendNav("exit");
+      } else if (event.code === "Space") {
+        stop();
+        if (state.playing) pause();
+        else play();
+      } else if (event.key === "r" || event.key === "R") {
+        reset();
+      } else if (event.key === "ArrowRight") {
+        stop();
+        step(1);
+      } else if (event.key === "ArrowLeft") {
+        stop();
+        step(-1);
+      } else if (event.key === "v" || event.key === "V") {
+        toggleExtra();
+      }
+    }
+    window.qaHandleKey = onKey;
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("message", function (event) {
+      if (!event.data || event.data.source !== "quantart-keys") return;
+      onKey(event.data);
+    });
+    window.addEventListener("resize", resize);
+    resize();
+    window.focus();
+    document.body.focus();
+    canvas.focus();
+  </script>
+</body>
+</html>
